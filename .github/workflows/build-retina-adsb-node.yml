@@ -1,0 +1,123 @@
+name: build-retina-adsb-node
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Image tag (e.g., v1.0.0, dev)"
+        required: true
+        default: dev
+      publish:
+        description: "Push to GHCR?"
+        required: true
+        default: "false"
+        type: choice
+        options: ["false", "true"]
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+      publish:
+        required: false
+        type: string
+        default: "false"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions: { contents: read, packages: write }
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-qemu-action@v3
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build retina-adsb-node
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/arm64
+          push: false
+          load: true
+          tags: retina-adsb-node:${{ inputs.tag }}
+          cache-from: type=registry,ref=ghcr.io/offworldlabs/retina-adsb-node:cache
+          cache-to: type=registry,ref=ghcr.io/offworldlabs/retina-adsb-node:cache,mode=max
+          labels: |
+            org.opencontainers.image.source=${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+
+      - name: Export image to tarball
+        run: docker save retina-adsb-node:${{ inputs.tag }} -o /tmp/retina-adsb-node.tar
+
+      - name: Upload image artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: retina-adsb-node-image
+          path: /tmp/retina-adsb-node.tar
+          retention-days: 1
+
+  test:
+    needs: build
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: docker/setup-qemu-action@v3  # needed: image is linux/arm64, runner is x86
+
+      - name: Download retina-adsb-node image
+        uses: actions/download-artifact@v4
+        with:
+          name: retina-adsb-node-image
+          path: /tmp
+
+      - name: Load image
+        run: |
+          docker load -i /tmp/retina-adsb-node.tar
+          echo "Loaded images:"
+          docker images | grep ${{ inputs.tag }}
+
+      # Unit tests run in ci.yml. This checks the image itself: readsb starts
+      # (proving its runtime libraries are present) and the selector reads a
+      # config.
+      - name: Smoke-test the image
+        run: |
+          IMAGE=retina-adsb-node:${{ inputs.tag }}
+          docker run --rm --entrypoint readsb "$IMAGE" --version
+          printf 'adsb:\n  receiver: 127.0.0.1,30005,beast_in\n' > /tmp/config.yml
+          docker run --rm -v /tmp/config.yml:/config/config.yml:ro "$IMAGE" --check-config \
+            | tee /tmp/check.json
+          grep -q '"receiver": "127.0.0.1,30005,beast_in"' /tmp/check.json
+
+  publish:
+    needs: test
+    if: ${{ inputs.publish == 'true' }}
+    runs-on: ubuntu-latest
+    permissions: { contents: read, packages: write }
+
+    steps:
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Download image
+        uses: actions/download-artifact@v4
+        with:
+          name: retina-adsb-node-image
+          path: /tmp
+
+      - name: Load and push retina-adsb-node
+        run: |
+          docker load -i /tmp/retina-adsb-node.tar
+          docker tag retina-adsb-node:${{ inputs.tag }} ghcr.io/offworldlabs/retina-adsb-node:${{ inputs.tag }}
+          docker push ghcr.io/offworldlabs/retina-adsb-node:${{ inputs.tag }}

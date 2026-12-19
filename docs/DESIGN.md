@@ -1,6 +1,7 @@
 # retina-adsb-node: one source of ADS-B truth per node
 
-Status: **draft for review**, 2026-12-19. No code exists yet.
+Status: **draft for review**, 2026-12-19. v0.1 (the external receiver and the
+network sources) is built; the dongle is not yet.
 
 ## The problem
 
@@ -115,9 +116,9 @@ USB access is through `/dev/bus/usb` plus a device rule
 passed to readsb as `--net-connector`, and readsb reconnects on its own if
 the receiver drops.
 
-It needs no detection: it is configured, or it is not. Its health comes from
-readsb's own counters: messages received from network inputs in the last
-minute.
+It needs no detection: it is configured, or it is not. It counts as live while
+readsb's total message counter (`messages` in its `aircraft.json`) keeps
+rising. If the counter stops rising for a minute, the receiver is `silent`.
 
 ### 2. Choosing a source (whole-source switching)
 
@@ -125,7 +126,7 @@ One source serves at a time, in this order:
 
 | Order | Source | Selected when |
 |---|---|---|
-| 1 | Local (dongle and/or external receiver) | readsb is running, its `aircraft.json` was written in the last 5 s, and at least one local input is live: the dongle is claimed, or the external receiver delivered messages in the last minute |
+| 1 | Local (dongle and/or external receiver) | readsb is running, its `aircraft.json` was written in the last 5 s, and its message counter rose in the last minute |
 | 2 | adsb.retina.fm | it answered within its timeout with valid v2 JSON (`ac` is an array) |
 | 3 | api.adsb.lol | as above |
 | none | (nothing) | no source qualifies |
@@ -137,10 +138,14 @@ Rules:
   memory straight away.** A slow upstream never slows blah2-api. That removes
   the trigger for blah2-api's frame-dropping bug.
 - **Each network source gets its own 1.5 s timeout**, an overall deadline that
-  bounds the whole read, and a size cap. A source that answers empty, or not
-  at all, moves selection on to the next one.
+  bounds the whole read, and an 8 MiB size cap. A source that answers empty,
+  with an error, with something other than a v2 envelope, or not at all,
+  moves selection on to the next one.
 - **Empty is only reported as empty if every network source answered empty.**
   That is a real quiet sky, and it is reported with source `none`.
+- **If no source answers at all, the last good answer is served** until its
+  data is 20 s old, which is the oldest position blah2-api will match. Then
+  the source is `none`.
 - Network sources need a receiver location (`location.rx`). Without one they
   are skipped and the status says so.
 
@@ -152,24 +157,35 @@ This is readsb's format, which blah2-api already reads:
 ```json
 {
   "now": 1797674543.0,
+  "messages": 182734,
   "aircraft": [ { "hex": "a1b2c3", "lat": 0, "lon": 0, "seen_pos": 0.4, "...": "..." } ],
-  "source": { "selected": "local", "age_s": 0.6, "reason": "dongle claimed" }
+  "source": { "selected": "local", "age_s": 0.6, "reason": "receiver live" }
 }
 ```
 
 - **`now`** is the time the data was true, in seconds. For local data it is
   readsb's own `now`. For network data it is the upstream's `now`, converted
-  from ms. **It is never the time the data was fetched or served.**
+  from ms, when that is plausible (no more than 5 s ahead or 60 s behind the
+  request); otherwise it is the time of the request. **It is never the time
+  the data was served.**
+- **`aircraft`** passes through as the source gave it: readsb's own objects,
+  or the v2 `ac` objects, which use the same field names. Nothing is dropped
+  or invented.
 - **`seen_pos`** passes through unchanged. blah2-api computes position time as
   `now - seen_pos`.
-- **`source`** is new. blah2-api ignores unknown keys today and can read this
-  later to tell a broken feed from an empty sky.
+- **`source`** is new. `selected` is `local`, the upstream's host name, or
+  `none`. blah2-api ignores unknown keys today and can read this later to tell
+  a broken feed from an empty sky.
 
-**`GET /health`** gives the state of every source:
-- the dongle: claimed, not present, ambiguous, or blocked by the kernel driver;
-- the external receiver: not configured, connected, or silent;
-- readsb, with message counts per input;
-- each upstream: last success and last error.
+**`GET /health`** reports the same `selected`, `reason` and `age_s`, plus:
+- `ok`: true while a source is serving, or while every network source agrees
+  the sky is empty. The HTTP status is 200 when `ok`, 503 otherwise.
+- `local`: the receiver address, its state (`no local receiver`,
+  `receiver invalid: ...`, `readsb not running`, `no readsb output yet`,
+  `readsb output stale`, `receiver silent`, `receiver live`), and readsb's
+  running state and restart count. Dongle states arrive with the dongle work.
+- `network`: each upstream's last success, last error and last aircraft count.
+- `notes`: any config value that was ignored, and why.
 
 **Beast on TCP 30005** is readsb's own output, available while readsb runs.
 It carries only what the local receivers heard. Until stage 3 it is bound so
@@ -182,15 +198,27 @@ A new `adsb:` block in `default.yml`. It is a new block, so no node's
 
 ```yaml
 adsb:
-  upstreams: ["https://adsb.retina.fm", "https://api.adsb.lol"]
-  radius_nm: 40
   receiver: ""      # external receiver "host,port,protocol"; empty = none
+  network: true     # use the network sources when no local receiver is live
+  upstreams: ["https://adsb.retina.fm", "https://api.adsb.lol"]
+  radius_nm: 40     # clamped to 250
   device: ""        # dongle override only; empty = auto-claim rule above
 ```
 
 `adsb.receiver` is migrated from `tar1090.adsb_source` when that is
 non-empty. Empty is the shipped default, so a non-empty value is always a
 real user choice and safe to carry over.
+
+**Until a node's config has an `adsb:` block**, the container reads today's
+`tar1090:` settings instead (`adsb_source`, `adsblol_fallback`,
+`adsblol_radius`, `adsb_upstreams`). That way a shadow run and the first
+release behave as the node is configured now. Once the block exists, the old
+keys are ignored.
+
+**Bad values never stop the container.** A value of the wrong type or format
+is ignored, the default is used, and the reason appears in `/health` under
+`notes`. Types are not coerced: the string `"false"` is not taken as false,
+and a coordinate given as a string is not a coordinate.
 
 - **The container reads the merged `config.yml` directly**, mounted
   read-only, as blah2-api does. It does not use environment variables or
@@ -206,9 +234,10 @@ real user choice and safe to carry over.
   readsb.
 - **librtlsdr** built with `-DDETACH_KERNEL_DRIVER=ON`, so readsb can take the
   dongle from the kernel's TV driver on nodes without the owl-os block (see
-  below).
-- **The selector** in Python, standard library only, matching retina-gui,
-  retina-tracker and retina-telemetry.
+  below). This arrives with the dongle work: v0.1 builds readsb for network
+  inputs only, as adsb-service does.
+- **The selector** in Python, matching retina-gui, retina-tracker and
+  retina-telemetry. Its only dependency is PyYAML, to read `config.yml`.
 
 ## Changes elsewhere
 
