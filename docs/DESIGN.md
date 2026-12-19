@@ -36,26 +36,55 @@ local USB receiver is the standard hardware.
 ## Design
 
 ```
-                     ┌─────────── retina-adsb-node ───────────┐
- USB RTL-SDR ───────►│ readsb (rtlsdr)                        │── HTTP /data/aircraft.json ──► blah2-api
- adsb.retina.fm ────►│ selector: one source at a time,        │── HTTP /health
- api.adsb.lol ──────►│ honest status                          │── Beast :30005 ──► tar1090 (stock image)
-                     └────────────────────────────────────────┘
+                       ┌─────────── retina-adsb-node ───────────┐
+ USB RTL-SDR ─────────►│ readsb: decodes every local receiver   │── HTTP /data/aircraft.json ──► blah2-api
+ external receiver ───►│   (dongle and/or external feed)        │── HTTP /health
+                       │                                        │── Beast :30005 ──► tar1090 (stock image)
+ adsb.retina.fm ──────►│ selector: local, or one network source │
+ api.adsb.lol ────────►│   at a time, with honest status        │
+                       └────────────────────────────────────────┘
 ```
 
 - **retina-adsb-node** is the only producer of ADS-B truth on a node.
 - **blah2-api** consumes `aircraft.json`. The format is unchanged, so it
   needs no code change.
 - **tar1090** runs the stock `sdr-enthusiasts/docker-tar1090` image and reads
-  the Beast output. **The map shows only what the dongle hears.** The network
-  sources feed truth, never the map.
+  the Beast output. **The map shows only what the local receivers hear.** The
+  network sources feed truth, never the map.
 - **tar1090-node is retired**: the fork, the proxy and the nginx patching.
+
+### Two kinds of source
+
+- **Local receivers** are raw ADS-B messages decoded on the node, with real
+  receipt times. There are two:
+  - **The USB dongle**, the fleet standard, claimed automatically.
+  - **An external receiver** the user already has, possibly better than the
+    dongle: a FlightAware box, their own readsb, or another node's dongle.
+    It is set with one setting.
+- **Network sources** are someone else's processed data: adsb.retina.fm, then
+  api.adsb.lol.
+
+**Both local receivers feed one readsb**, which decodes messages from either
+or both, as a decoder with several antennas does. A node that has only one of
+the two, or loses one, carries on with the other without any switching.
+Combining raw messages in the decoder is not the per-aircraft merging this
+design rules out. That would be mixing local data with network data of a
+different freshness.
+
+**Whole-source switching** is between *local* (whatever readsb is decoding)
+and *network*.
 
 ## retina-adsb-node
 
 Two processes in one container:
-- **readsb**, which runs only while a dongle is claimed.
-- **The selector**, a small single-file service.
+- **readsb**, which runs while at least one local receiver is available.
+- **The selector**, a small single-file service. It starts and stops readsb,
+  chooses the source and serves the outputs.
+
+The container uses **host networking**, as blah2-api does. That way a
+receiver address of `127.0.0.1` means the node itself, not the inside of the
+container. It also makes LAN publishing in stage 3 a matter of the bind
+address.
 
 ### 1. Claiming the dongle
 
@@ -67,9 +96,10 @@ claims the dongle only when the choice is unambiguous:
    device type from blah2's `config.yml`, which is mounted read-only. This
    protects a KrakenSDR, which shows up as five RTL devices.
 
-If both hold, it starts readsb on that device. If either stops holding (the
-dongle is unplugged, or a second RTL device appears), it stops readsb and
-reports why.
+If both hold, readsb is (re)started with the device. If either stops holding
+(the dongle is unplugged, or a second RTL device appears), readsb is
+restarted without it, or stopped if there is no external receiver, and the
+status says why.
 
 - **Override for unusual nodes:** an optional `adsb.device` setting naming a
   device explicitly. Normally it is unset.
@@ -78,13 +108,24 @@ reports why.
 USB access is through `/dev/bus/usb` plus a device rule
 (`device_cgroup_rules: ['c 189:* rmw']`), not `privileged`.
 
+### 1b. An external receiver
+
+`adsb.receiver: "host,port,protocol"` is the same format as today's
+`tar1090.adsb_source`, for example `192.168.1.50,30005,beast_in`. It is
+passed to readsb as `--net-connector`, and readsb reconnects on its own if
+the receiver drops.
+
+It needs no detection: it is configured, or it is not. Its health comes from
+readsb's own counters: messages received from network inputs in the last
+minute.
+
 ### 2. Choosing a source (whole-source switching)
 
 One source serves at a time, in this order:
 
 | Order | Source | Selected when |
 |---|---|---|
-| 1 | Local dongle | it is claimed, readsb is running, and readsb's `aircraft.json` was written in the last 5 s |
+| 1 | Local (dongle and/or external receiver) | readsb is running, its `aircraft.json` was written in the last 5 s, and at least one local input is live: the dongle is claimed, or the external receiver delivered messages in the last minute |
 | 2 | adsb.retina.fm | it answered within its timeout with valid v2 JSON (`ac` is an array) |
 | 3 | api.adsb.lol | as above |
 | none | (nothing) | no source qualifies |
@@ -124,13 +165,15 @@ This is readsb's format, which blah2-api already reads:
 - **`source`** is new. blah2-api ignores unknown keys today and can read this
   later to tell a broken feed from an empty sky.
 
-**`GET /health`** gives the state of every source: dongle (claimed, not
-present, ambiguous, blocked by the kernel driver), readsb, and each upstream
-(last success, last error).
+**`GET /health`** gives the state of every source:
+- the dongle: claimed, not present, ambiguous, or blocked by the kernel driver;
+- the external receiver: not configured, connected, or silent;
+- readsb, with message counts per input;
+- each upstream: last success and last error.
 
-**Beast on TCP 30005** is readsb's own output, available while the dongle is
-claimed. tar1090 reads it inside the compose network. It is not exposed to
-the LAN until stage 3.
+**Beast on TCP 30005** is readsb's own output, available while readsb runs.
+It carries only what the local receivers heard. Until stage 3 it is bound so
+that tar1090 can reach it but the LAN cannot (see open question 6).
 
 ### 4. Configuration
 
@@ -141,8 +184,13 @@ A new `adsb:` block in `default.yml`. It is a new block, so no node's
 adsb:
   upstreams: ["https://adsb.retina.fm", "https://api.adsb.lol"]
   radius_nm: 40
-  device: ""        # override only; empty = auto-claim rule above
+  receiver: ""      # external receiver "host,port,protocol"; empty = none
+  device: ""        # dongle override only; empty = auto-claim rule above
 ```
+
+`adsb.receiver` is migrated from `tar1090.adsb_source` when that is
+non-empty. Empty is the shipped default, so a non-empty value is always a
+real user choice and safe to carry over.
 
 - **The container reads the merged `config.yml` directly**, mounted
   read-only, as blah2-api does. It does not use environment variables or
@@ -166,7 +214,7 @@ adsb:
 
 | Repo | Change |
 |---|---|
-| retina-node | Add the `retina-adsb-node` service. Switch `tar1090` to the stock image with `READSB_NET_CONNECTOR=retina-adsb-node,30005,beast_in`. Add the `adsb:` block. Add a merger migration that rewrites `truth.adsb.tar1090` from exactly `localhost:8078` (the shipped default, never a user choice) to the new address, following `migrate_adsb_truth_server()`. Drop the `tar1090.adsblol_*`, `adsb_upstreams` and `adsb_source` keys and their `.env` generation. |
+| retina-node | Add the `retina-adsb-node` service. Switch `tar1090` to the stock image with `READSB_NET_CONNECTOR=retina-adsb-node,30005,beast_in`. Add the `adsb:` block. Add a merger migration that rewrites `truth.adsb.tar1090` from exactly `localhost:8078` (the shipped default, never a user choice) to the new address, following `migrate_adsb_truth_server()`. Migrate a non-empty `tar1090.adsb_source` to `adsb.receiver`. Drop the `tar1090.adsblol_*`, `adsb_upstreams` and `adsb_source` keys and their `.env` generation. |
 | blah2-arm | None required. Separately recommended: stop dropping detection frames during a fetch (audit finding, independent of this design). Later: read `source`. |
 | owl-os | Add `/etc/modprobe.d/blacklist-rtl-sdr.conf` blocking `dvb_usb_rtl28xxu`, `rtl2832`, `rtl2832_sdr` and `rtl2830`. **Never block `videodev`/`videobuf2_*`**, which the Pi's camera pipeline and HEVC decoder use. Until an image carries this, librtlsdr's auto-detach covers it. |
 | retina-gui | Rename the "tar1090" config section to "ADS-B" and point it at `adsb:`. The map card stays. |
@@ -180,7 +228,10 @@ a blah2-arm change for no functional gain.
 | Situation | Truth for blah2-api | Map | Status says |
 |---|---|---|---|
 | Dongle working | local | dongle aircraft | `local` |
-| No dongle | network | empty | `no RTL device` |
+| Dongle and external receiver both working | local (both decoded) | aircraft from both | `local`, with counts per input |
+| External receiver drops, dongle still working | local (dongle) | dongle aircraft | `local`, `receiver silent` |
+| External receiver only, and it drops | network within a minute | stale, then empty | `receiver silent` |
+| No dongle and no external receiver | network | empty | `no RTL device` |
 | Two RTL devices, or blah2 uses RTL | network | empty | `ambiguous: not claiming` |
 | Kernel driver holds the dongle and detach fails | network | empty | `blocked by dvb_usb_rtl28xxu` |
 | readsb stops writing | network within 5 s | stale, then empty | `local stale` |
@@ -196,15 +247,17 @@ These are deliberately left out to keep this simple:
 - MLAT, feeding ADSBHub or adsb.lol, gRPC, and fusion per field group (the
   adsb-service target design).
 - Showing network aircraft on the map.
-- Sharing the dongle with LAN peers. That is stage 3, which builds on the
-  Beast port.
+- Sharing the dongle with LAN peers automatically. That is stage 3. Another
+  node's Beast port is already usable by hand as an `adsb.receiver`, so stage 3
+  only adds publishing on the LAN and, if wanted, discovery.
 - Provisioning dongles: serials, EEPROM writes, per-node setup.
 
 ## Open questions
 
 1. **Dead antenna vs empty sky.** With a dongle claimed, should "readsb
-   running but no messages for N minutes" count as unhealthy and fall back to
-   the network? It is simple to add, but N needs data. Decide after measuring.
+   running but no messages from the dongle for N minutes" count as unhealthy
+   and fall back to the network? The external receiver already has a
+   one-minute silence rule. It is simple to add, but N needs data. Decide after measuring.
 2. **Gain.** readsb's default, a fixed value, or adaptive. Decide from the
    measurement below.
 3. **Port for the HTTP output.** Proposal: `127.0.0.1:8079` on the host, so
@@ -214,10 +267,30 @@ These are deliberately left out to keep this simple:
 5. **Nodes with a non-default radius.** Carry over `tar1090.adsblol_radius`
    when it differs from the shipped 40, or let `radius_nm` start at 40
    everywhere.
+6. **How tar1090 reaches the Beast port.** retina-adsb-node is on the host
+   network and tar1090 is on the compose bridge. Options:
+   - bind readsb's Beast output to the Docker bridge address, and give tar1090
+     `extra_hosts: host.docker.internal:host-gateway`; or
+   - move tar1090 to host networking too.
 
-## Before writing code
+## Build order
 
-Measure a dongle on a lab node for an hour, comparing it with adsb.lol:
-aircraft count, range and message rate. Do it with the kernel driver left in
-place, to prove auto-detach works inside a container. This settles open
-questions 1 and 2, and confirms whole-source switching is acceptable.
+1. **v0.1, parity with today.** readsb with the external receiver only (no
+   device), plus the two network sources, the selector, the outputs, the
+   health endpoint, tests and CI. Any node that uses `tar1090.adsb_source`
+   today keeps its receiver at cutover. Most of the review's bugs are fixed by
+   construction.
+2. **Shadow run on lab nodes.** The container runs beside the current stack
+   with nothing reading it. Compare its output with tar1090's and with
+   adsb.lol directly.
+3. **Cutover.** A retina-node release adds the service and migrates
+   `truth.adsb.tar1090` and `tar1090.adsb_source`. tar1090 is left as it is.
+4. **The dongle.** The claim rule, USB access and auto-detach. Before this,
+   measure a dongle on a lab node for an hour against adsb.lol (aircraft
+   count, range, message rate) with the kernel driver left in place, to prove
+   auto-detach works inside a container. That settles open questions 1 and 2.
+5. **tar1090 goes back to the stock image**, reading the Beast port.
+   tar1090-node is retired.
+6. **Stage 3: LAN publishing.**
+
+The blah2-api frame-drop fix is independent and can land at any point.

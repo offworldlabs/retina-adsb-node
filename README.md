@@ -2,13 +2,15 @@
 
 The single source of ADS-B truth on a RETINA node.
 
-It decodes a USB RTL-SDR dongle when one is plugged in, falls back to network
-sources (adsb.retina.fm, then api.adsb.lol) when there is no dongle, and
-publishes one `aircraft.json` that blah2-api matches radar detections against.
-Its status always says which source is in use, or that there is none.
+It decodes the node's local receivers: a USB RTL-SDR dongle when one is
+plugged in, an external receiver the user already has, or both. It falls back
+to network sources (adsb.retina.fm, then api.adsb.lol) when no local receiver
+is live. It publishes one `aircraft.json` that blah2-api matches radar
+detections against. Its status always says which source is in use, or that
+there is none.
 
 The tar1090 map reads this container's Beast output and shows only what the
-dongle hears.
+local receivers hear.
 
 ## Status
 
