@@ -118,7 +118,10 @@ the receiver drops.
 
 It needs no detection: it is configured, or it is not. It counts as live while
 readsb's total message counter (`messages` in its `aircraft.json`) keeps
-rising. If the counter stops rising for a minute, the receiver is `silent`.
+rising. If the counter stops rising for 20 s, the receiver is `silent`. That
+is blah2-api's match age: past it, the receiver's last positions are useless to
+blah2-api, so the network serves instead. A working receiver in a very quiet
+sky may switch to the network and back, which is harmless.
 
 ### 2. Choosing a source (whole-source switching)
 
@@ -126,7 +129,7 @@ One source serves at a time, in this order:
 
 | Order | Source | Selected when |
 |---|---|---|
-| 1 | Local (dongle and/or external receiver) | readsb is running, its `aircraft.json` was written in the last 5 s, and its message counter rose in the last minute |
+| 1 | Local (dongle and/or external receiver) | readsb is running, its `aircraft.json` was written in the last 5 s, and its message counter rose in the last 20 s |
 | 2 | adsb.retina.fm | it answered within its timeout with valid v2 JSON (`ac` is an array) |
 | 3 | api.adsb.lol | as above |
 | none | (nothing) | no source qualifies |
@@ -226,6 +229,8 @@ and a coordinate given as a string is not a coordinate.
   values, and changes that only apply on container recreate. A config change
   takes effect on a container restart.
 - **The receiver location comes from `location.rx`.** No second copy is kept.
+  The container's own log line for the readsb command leaves the location
+  out. readsb still prints it once when it starts, which we cannot turn off.
 
 ### 5. Image
 
@@ -259,7 +264,7 @@ a blah2-arm change for no functional gain.
 | Dongle working | local | dongle aircraft | `local` |
 | Dongle and external receiver both working | local (both decoded) | aircraft from both | `local`, with counts per input |
 | External receiver drops, dongle still working | local (dongle) | dongle aircraft | `local`, `receiver silent` |
-| External receiver only, and it drops | network within a minute | stale, then empty | `receiver silent` |
+| External receiver only, and it drops | network within 20 s | stale, then empty | `receiver silent` |
 | No dongle and no external receiver | network | empty | `no RTL device` |
 | Two RTL devices, or blah2 uses RTL | network | empty | `ambiguous: not claiming` |
 | Kernel driver holds the dongle and detach fails | network | empty | `blocked by dvb_usb_rtl28xxu` |
@@ -286,7 +291,7 @@ These are deliberately left out to keep this simple:
 1. **Dead antenna vs empty sky.** With a dongle claimed, should "readsb
    running but no messages from the dongle for N minutes" count as unhealthy
    and fall back to the network? The external receiver already has a
-   one-minute silence rule. It is simple to add, but N needs data. Decide after measuring.
+   20 s silence rule. It is simple to add, but N needs data. Decide after measuring.
 2. **Gain.** readsb's default, a fixed value, or adaptive. Decide from the
    measurement below.
 3. **Port for the HTTP output.** Proposal: `127.0.0.1:8079` on the host, so
@@ -301,6 +306,13 @@ These are deliberately left out to keep this simple:
    - bind readsb's Beast output to the Docker bridge address, and give tar1090
      `extra_hosts: host.docker.internal:host-gateway`; or
    - move tar1090 to host networking too.
+7. **Receivers that only send SBS.** readsb cannot rebuild Beast messages from
+   decoded SBS text, so with an `sbs_in` receiver the Beast output is nearly
+   empty (seen in testing). Truth is unaffected, because it comes from
+   `aircraft.json`. The map (step 5) and LAN sharing (step 6) read the Beast
+   output, so they would show nothing for those users. Options: tell users to
+   send Beast where their receiver offers it (most do), or have tar1090 read
+   `aircraft.json` as well. Decide with the tar1090 work.
 
 ## Build order
 

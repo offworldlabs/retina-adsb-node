@@ -49,7 +49,9 @@ USER_AGENT = f"retina-adsb-node/{__version__} (+https://github.com/offworldlabs/
 
 TICK_S = 1.0
 LOCAL_FRESH_S = 5.0  # readsb rewrites aircraft.json every second
-RECEIVER_SILENT_S = 60.0  # no new messages for this long and the receiver counts as silent
+# No new messages for this long and the receiver counts as silent. Kept equal to
+# blah2-api's match age: past it, a silent receiver's positions are useless.
+RECEIVER_SILENT_S = 20.0
 NETWORK_INTERVAL_S = 3.0
 SOURCE_TIMEOUT_S = 1.5
 MAX_BODY_BYTES = 8 * 1024 * 1024
@@ -292,6 +294,13 @@ def readsb_command(settings: Settings, binary: str, json_dir: Path, beast_port: 
     return command
 
 
+def loggable(command: list[str]) -> str:
+    """The readsb command for the log, with the node's location left out."""
+    return " ".join(
+        "--lat=..." if a.startswith("--lat=") else "--lon=..." if a.startswith("--lon=") else a for a in command
+    )
+
+
 class Readsb:
     """Keeps one readsb process running, restarting it if it exits."""
 
@@ -313,7 +322,7 @@ class Readsb:
             self.restarts += 1
             self._next_start = time.monotonic() + READSB_RESTART_DELAY_S
         if time.monotonic() >= self._next_start:
-            log.info("starting readsb: %s", " ".join(self.command))
+            log.info("starting readsb: %s", loggable(self.command))
             try:
                 self.process = subprocess.Popen(self.command)
             except OSError as exc:

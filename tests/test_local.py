@@ -7,7 +7,7 @@ from pathlib import Path
 from conftest import AIRCRAFT, v2
 
 import retina_adsb_node
-from retina_adsb_node import Receiver, Selector, Settings, readsb_command
+from retina_adsb_node import Receiver, Selector, Settings, loggable, readsb_command
 
 RECEIVER = Receiver("192.168.1.50", 30005, "beast_in")
 
@@ -92,3 +92,16 @@ def test_readsb_command():
     assert "--net-bind-address=127.0.0.1" in command
     assert "--lat=51.5" in command
     assert "--lon=-0.1" in command
+
+
+def test_the_logged_command_leaves_out_the_location():
+    settings = Settings(receiver=RECEIVER, location=(51.5, -0.1))
+    logged = loggable(readsb_command(settings, "readsb", Path("/run/readsb"), 30005, "127.0.0.1"))
+    assert "51.5" not in logged
+    assert "-0.1" not in logged
+    assert "--lat=..." in logged
+    assert "--net-connector=192.168.1.50,30005,beast_in" in logged
+
+
+def test_silence_matches_blah2_apis_match_age():
+    assert retina_adsb_node.RECEIVER_SILENT_S <= retina_adsb_node.NETWORK_MAX_AGE_S
