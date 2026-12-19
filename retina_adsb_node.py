@@ -35,7 +35,7 @@ from urllib.parse import urlsplit
 
 import yaml
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 log = logging.getLogger("retina-adsb-node")
 
@@ -59,6 +59,10 @@ NETWORK_MAX_AGE_S = 20.0  # blah2-api's matcher ignores positions older than thi
 UPSTREAM_FUTURE_SKEW_S = 5.0
 UPSTREAM_PAST_SKEW_S = 60.0
 READSB_RESTART_DELAY_S = 5.0
+# A rate-limited upstream (HTTP 429) is left alone for its Retry-After, or this
+# long without one, and never longer than the cap.
+RATE_LIMIT_DEFAULT_S = 10.0
+RATE_LIMIT_MAX_S = 600.0
 
 
 # --------------------------------------------------------------------------
@@ -211,6 +215,21 @@ def load_settings(path: Path) -> Settings:
 class SourceError(Exception):
     """A network source did not give a usable answer."""
 
+    def __init__(self, message: str, retry_after_s: float | None = None):
+        super().__init__(message)
+        self.retry_after_s = retry_after_s  # set for HTTP 429: wait this long before asking again
+
+
+def retry_after(value: str | None) -> float:
+    """Seconds to wait after an HTTP 429, from its Retry-After header (seconds form only)."""
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return RATE_LIMIT_DEFAULT_S
+    if not math.isfinite(seconds) or seconds < 0:
+        return RATE_LIMIT_DEFAULT_S
+    return min(seconds, RATE_LIMIT_MAX_S)
+
 
 def _fmt(value: float) -> str:
     return str(int(value)) if float(value).is_integer() else repr(float(value))
@@ -255,6 +274,8 @@ def fetch_v2(url: str, timeout: float = SOURCE_TIMEOUT_S, max_bytes: int = MAX_B
                 if time.monotonic() > deadline:
                     raise SourceError("timed out reading the response")
     except urllib.error.HTTPError as exc:
+        if exc.code == 429:
+            raise SourceError("HTTP 429", retry_after(exc.headers.get("Retry-After"))) from None
         raise SourceError(f"HTTP {exc.code}") from None
     except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
         reason = getattr(exc, "reason", None) or exc
@@ -349,6 +370,7 @@ class UpstreamState:
     last_success: float | None = None  # wall time
     last_error: str | None = None
     last_aircraft: int | None = None
+    retry_at: float = 0.0  # monotonic; not asked again before this after an HTTP 429
 
     @property
     def name(self) -> str:
@@ -419,22 +441,28 @@ class Selector:
 
     def _refresh_network(self) -> None:
         self._last_network_attempt = time.monotonic()
-        answered_empty = False
+        all_answered_empty = True
         for upstream in self.upstreams:
+            if time.monotonic() < upstream.retry_at:
+                all_answered_empty = False  # rate limited: not asked, so not known to be empty
+                continue
             try:
                 now, aircraft = self.fetch(upstream_url(upstream.base, self.settings.location, self.settings.radius_nm))
             except SourceError as exc:
                 upstream.last_error = str(exc)
+                if exc.retry_after_s is not None:
+                    upstream.retry_at = time.monotonic() + exc.retry_after_s
                 log.info("%s: %s", upstream.name, exc)
+                all_answered_empty = False
                 continue
             upstream.last_success, upstream.last_error, upstream.last_aircraft = time.time(), None, len(aircraft)
             if aircraft:
                 self.network_result = NetworkResult(upstream.name, now, aircraft)
                 return
-            answered_empty = True
-        if answered_empty:
+        # A quiet sky only when every source answered empty. If any failed or was
+        # skipped, keep the previous result, which ages out after NETWORK_MAX_AGE_S.
+        if all_answered_empty:
             self.network_result = NetworkResult(None, time.time())
-        # Otherwise nothing answered: keep the previous result, which ages out.
 
     def _network(self) -> tuple[NetworkResult | None, str]:
         s = self.settings
@@ -497,6 +525,7 @@ class Selector:
                         "last_success_age_s": round(time.time() - u.last_success, 1) if u.last_success else None,
                         "last_error": u.last_error,
                         "last_aircraft": u.last_aircraft,
+                        "retry_in_s": round(max(0.0, u.retry_at - time.monotonic()), 1) or None,
                     }
                     for u in self.upstreams
                 ],

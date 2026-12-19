@@ -27,7 +27,7 @@ AIRCRAFT = [{"hex": "a1b2c3", "lat": 51.5, "lon": -0.1, "seen_pos": 0.4, "alt_ba
 class FakeUpstream:
     """Serves /<name>/v2/... with a behaviour chosen per name.
 
-    Behaviours: ("json", dict), ("status", code), ("hang", seconds),
+    Behaviours: ("json", dict), ("status", code[, headers]), ("hang", seconds),
     ("reset",), ("drip", seconds_per_byte), ("raw", bytes).
     """
 
@@ -46,6 +46,8 @@ class FakeUpstream:
                     return
                 if kind == "status":
                     self.send_response(args[0])
+                    for header, value in (args[1] if len(args) > 1 else {}).items():
+                        self.send_header(header, value)
                     self.send_header("Content-Length", "0")
                     self.end_headers()
                     return
