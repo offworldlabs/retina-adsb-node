@@ -7,11 +7,14 @@ from conftest import AIRCRAFT, v2
 
 from retina_adsb_node import (
     NETWORK_MAX_AGE_S,
+    RATE_LIMIT_DEFAULT_S,
+    RATE_LIMIT_MAX_S,
     SOURCE_TIMEOUT_S,
     Selector,
     Settings,
     SourceError,
     fetch_v2,
+    retry_after,
     upstream_now,
     upstream_url,
 )
@@ -111,6 +114,71 @@ def test_every_source_failing_is_unhealthy_and_says_why(tmp_path, upstream):
     assert health["ok"] is False
     assert "HTTP 503" in health["reason"]
     assert "HTTP 429" in health["reason"]
+
+
+def test_one_source_empty_and_one_failing_is_not_a_quiet_sky(tmp_path, upstream):
+    upstream.behaviours |= {"a": ("json", v2([])), "b": ("status", 500)}
+    health = selector(tmp_path, upstream, "a", "b").health()
+    assert health["selected"] == "none"
+    assert health["ok"] is False
+
+
+def test_one_source_empty_and_one_failing_keeps_the_last_good_answer(tmp_path, upstream):
+    # Seen live: an empty first upstream plus a 429 from the second replaced a
+    # 2 s old answer from the second with an empty sky.
+    upstream.behaviours |= {"a": ("json", v2([])), "b": ("json", v2(AIRCRAFT))}
+    s = selector(tmp_path, upstream, "a", "b")
+    assert s.health()["aircraft"] == 1
+    upstream.behaviours["b"] = ("status", 500)
+    s._last_network_attempt = None
+    s.tick()
+    assert s.health()["aircraft"] == 1
+    assert s.health()["ok"] is True
+
+
+def test_a_rate_limited_source_is_left_alone_for_its_retry_after(tmp_path, upstream):
+    upstream.behaviours |= {"a": ("json", v2([])), "b": ("status", 429, {"Retry-After": "30"})}
+    s = selector(tmp_path, upstream, "a", "b")
+    for _ in range(3):
+        s._last_network_attempt = None
+        s.tick()
+    assert upstream.hits["a"] == 4  # one refresh on start, then three more
+    assert upstream.hits["b"] == 1
+    b = s.health()["network"]["upstreams"][1]
+    assert b["last_error"] == "HTTP 429"
+    assert 25 < b["retry_in_s"] <= 30
+
+
+def test_a_rate_limited_source_is_asked_again_after_its_retry_after(tmp_path, upstream):
+    upstream.behaviours["a"] = ("status", 429, {"Retry-After": "0"})
+    s = selector(tmp_path, upstream, "a")
+    upstream.behaviours["a"] = ("json", v2(AIRCRAFT))
+    s._last_network_attempt = None
+    s.tick()
+    assert upstream.hits["a"] == 2
+    assert s.health()["aircraft"] == 1
+
+
+def test_fetch_reports_how_long_a_429_asks_to_wait(upstream):
+    upstream.behaviours["a"] = ("status", 429, {"Retry-After": "3"})
+    with pytest.raises(SourceError) as error:
+        fetch_v2(upstream.base("a") + "/v2/x")
+    assert error.value.retry_after_s == 3
+
+
+@pytest.mark.parametrize(
+    ("header", "seconds"),
+    [
+        ("3", 3),
+        (None, RATE_LIMIT_DEFAULT_S),
+        ("Wed, 21 Oct 2026 07:28:00 GMT", RATE_LIMIT_DEFAULT_S),
+        ("-1", RATE_LIMIT_DEFAULT_S),
+        ("nan", RATE_LIMIT_DEFAULT_S),
+        ("86400", RATE_LIMIT_MAX_S),
+    ],
+)
+def test_retry_after_parsing(header, seconds):
+    assert retry_after(header) == seconds
 
 
 def test_last_good_answer_is_served_until_it_is_too_old(tmp_path, upstream):

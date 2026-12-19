@@ -145,10 +145,19 @@ Rules:
   with an error, with something other than a v2 envelope, or not at all,
   moves selection on to the next one.
 - **Empty is only reported as empty if every network source answered empty.**
-  That is a real quiet sky, and it is reported with source `none`.
-- **If no source answers at all, the last good answer is served** until its
-  data is 20 s old, which is the oldest position blah2-api will match. Then
-  the source is `none`.
+  That is a real quiet sky, and it is reported with source `none`. If one
+  answered empty and another failed, that is not a quiet sky: the failing one
+  may have aircraft. (v0.1.0 got this wrong, and a shadow run caught it: an
+  empty adsb.retina.fm plus a rate-limited adsb.lol replaced a 2 s old adsb.lol
+  answer with an empty sky.)
+- **If no source gives aircraft and the sky is not known to be quiet, the last
+  good answer is served** until its data is 20 s old, which is the oldest
+  position blah2-api will match. Then the source is `none`.
+- **A rate-limited source (HTTP 429) is not asked again until its
+  `Retry-After`** (seconds form; 10 s without one; never more than 10 minutes).
+  adsb.lol rate-limits at about our polling rate: in the first shadow run it
+  answered 429, with `retry-after: 3`, to about 1 request in 7. Asking again
+  sooner only prolongs the limit.
 - Network sources need a receiver location (`location.rx`). Without one they
   are skipped and the status says so.
 
@@ -187,7 +196,8 @@ This is readsb's format, which blah2-api already reads:
   `receiver invalid: ...`, `readsb not running`, `no readsb output yet`,
   `readsb output stale`, `receiver silent`, `receiver live`), and readsb's
   running state and restart count. Dongle states arrive with the dongle work.
-- `network`: each upstream's last success, last error and last aircraft count.
+- `network`: each upstream's last success, last error and last aircraft count,
+  and `retry_in_s` while it is rate-limited.
 - `notes`: any config value that was ignored, and why.
 
 **Beast on TCP 30005** is readsb's own output, available while readsb runs.
@@ -270,6 +280,7 @@ a blah2-arm change for no functional gain.
 | Kernel driver holds the dongle and detach fails | network | empty | `blocked by dvb_usb_rtl28xxu` |
 | readsb stops writing | network within 5 s | stale, then empty | `local stale` |
 | First upstream empty, hanging or failing | second upstream | (unchanged) | which source failed, and why |
+| First upstream empty, second rate-limited | last good answer from the second, for up to 20 s | (unchanged) | `HTTP 429` and `retry_in_s` |
 | Every upstream fails | none | (unchanged) | `none` plus the errors |
 | No receiver location | local only | (unchanged) | `no location` |
 
@@ -313,6 +324,12 @@ These are deliberately left out to keep this simple:
    output, so they would show nothing for those users. Options: tell users to
    send Beast where their receiver offers it (most do), or have tar1090 read
    `aircraft.json` as well. Decide with the tar1090 work.
+8. **adsb.lol's daily allowance.** Its replies carry
+   `x-ratelimit-limit: 500, 500;w=86400`, which reads as 500 requests a day.
+   Polling every 3 s would use that in under half an hour, yet the remaining
+   count did not fall in step with our requests. If a daily cap is enforced,
+   tier 4 needs a much slower poll (or an API key). The shadow runs record
+   every 429, so decide from their data.
 
 ## Build order
 
