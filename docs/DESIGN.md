@@ -1,7 +1,9 @@
 # retina-adsb-node: one source of ADS-B truth per node
 
-Status: **draft for review**, 2026-12-19. v0.1 (the external receiver and the
-network sources) is built; the dongle is not yet.
+Status: **draft for review**, 2026-12-20. v0.1 (the external receiver and the
+network sources) is released and tested. v0.2 adds the USB dongle, tested on
+a real dongle. Open question 9 (merging per aircraft) is the next design
+question.
 
 ## The problem
 
@@ -97,13 +99,33 @@ claims the dongle only when the choice is unambiguous:
    device type from blah2's `config.yml`, which is mounted read-only. This
    protects a KrakenSDR, which shows up as five RTL devices.
 
+blah2's capture type counts as RTL-based when it is `Kraken` or contains
+"rtl" (blah2's other types are `RspDuo`, `Usrp`, `HackRF` and `Pluto`).
+
 If both hold, readsb is (re)started with the device. If either stops holding
 (the dongle is unplugged, or a second RTL device appears), readsb is
 restarted without it, or stopped if there is no external receiver, and the
-status says why.
+status says why. A restart for a claim change is not counted as a readsb
+restart.
 
-- **Override for unusual nodes:** an optional `adsb.device` setting naming a
-  device explicitly. Normally it is unset.
+- **readsb is told which device to open, every time.** With the dongle claimed
+  it runs with `--device-type=rtlsdr --device=0` (exactly one RTL device is
+  attached, so librtlsdr's index 0 is it). Otherwise it runs with
+  `--device-type=none`. readsb built with RTL-SDR support would otherwise open
+  whatever RTL device it finds, including one the rule chose not to claim.
+- **Liveness is the same rule as for an external receiver:** readsb's message
+  counter must have risen in the last 20 s. A dongle with a dead antenna and a
+  dongle under an empty sky both go quiet, and both hand over to the network.
+- **If the kernel's TV driver is still bound to the dongle and readsb has
+  exited since the claim**, auto-detach failed and the state says
+  `blocked by dvb_usb_rtl28xxu`.
+- **Override for unusual nodes:** an optional `adsb.device` setting. Unset (or
+  `auto`) applies the rule; `off` never claims; any other value is the serial
+  number of the one dongle to claim, which skips both checks. readsb treats
+  an all-digit value that does not start with 0 as a device index when that
+  index exists, so serial `1` with two dongles attached would open index 1.
+  Serials with letters, or starting with 0 like the common factory serial
+  `00000001`, are matched as serials.
 - **No dongle provisioning:** no serials or per-node setup.
 
 USB access is through `/dev/bus/usb` plus a device rule
@@ -195,7 +217,12 @@ This is readsb's format, which blah2-api already reads:
 - `local`: the receiver address, its state (`no local receiver`,
   `receiver invalid: ...`, `readsb not running`, `no readsb output yet`,
   `readsb output stale`, `receiver silent`, `receiver live`), and readsb's
-  running state and restart count. Dongle states arrive with the dongle work.
+  running state and restart count. Under `dongle`: its state (`no RTL device`,
+  `claimed <usb>`, `ambiguous: N RTL devices; not claiming`,
+  `blah2 uses an RTL radio (<type>); not claiming`,
+  `blocked by dvb_usb_rtl28xxu`, `turned off (adsb.device: off)`,
+  `adsb.device '<serial>' is not attached`), which USB device is claimed, and
+  every RTL device seen, with its id, serial and kernel driver.
 - `network`: each upstream's last success, last error and last aircraft count,
   and `retry_in_s` while it is rate-limited.
 - `notes`: any config value that was ignored, and why.
@@ -215,7 +242,7 @@ adsb:
   network: true     # use the network sources when no local receiver is live
   upstreams: ["https://adsb.retina.fm", "https://api.adsb.lol"]
   radius_nm: 40     # clamped to 250
-  device: ""        # dongle override only; empty = auto-claim rule above
+  device: ""        # empty or "auto": the claim rule; "off": never claim; else a dongle serial
 ```
 
 `adsb.receiver` is migrated from `tar1090.adsb_source` when that is
@@ -238,6 +265,7 @@ and a coordinate given as a string is not a coordinate.
   `.env`. That avoids the whole compose `.env` class of bugs: unescaped
   values, and changes that only apply on container recreate. A config change
   takes effect on a container restart.
+- **blah2's capture type comes from `capture.device.type`** in the same file.
 - **The receiver location comes from `location.rx`.** No second copy is kept.
   The container's own log line for the readsb command leaves the location
   out. readsb still prints it once when it starts, which we cannot turn off.
@@ -247,10 +275,16 @@ and a coordinate given as a string is not a coordinate.
 - **readsb** built from source in a multi-stage Dockerfile, pinned to the
   version adsb-service already uses (v3.16.16, `d9a4c62`), so the org runs one
   readsb.
-- **librtlsdr** built with `-DDETACH_KERNEL_DRIVER=ON`, so readsb can take the
-  dongle from the kernel's TV driver on nodes without the owl-os block (see
-  below). This arrives with the dongle work: v0.1 builds readsb for network
-  inputs only, as adsb-service does.
+- **readsb is built with `RTLSDR=yes`**, against **librtlsdr v2.0.3**
+  (`797f814`, osmocom) built from source with `-DDETACH_KERNEL_DRIVER=ON`, so
+  readsb can take the dongle from the kernel's TV driver on nodes without the
+  owl-os block (see below). CI checks both: readsb reports `ENABLE_RTLSDR`, and
+  librtlsdr contains its detach code. `rtl_test` is kept in the image for
+  diagnosing a dongle on a node.
+- **USB access** (set in retina-node's compose file): `/dev/bus/usb` mounted,
+  plus `device_cgroup_rules: ['c 189:* rmw']`, so a dongle plugged in later is
+  usable without a restart. Not `privileged`. The scan reads
+  `/sys/bus/usb/devices`, which every container can read.
 - **The selector** in Python, matching retina-gui, retina-tracker and
   retina-telemetry. Its only dependency is PyYAML, to read `config.yml`.
 
@@ -276,7 +310,8 @@ a blah2-arm change for no functional gain.
 | External receiver drops, dongle still working | local (dongle) | dongle aircraft | `local`, `receiver silent` |
 | External receiver only, and it drops | network within 20 s | stale, then empty | `receiver silent` |
 | No dongle and no external receiver | network | empty | `no RTL device` |
-| Two RTL devices, or blah2 uses RTL | network | empty | `ambiguous: not claiming` |
+| Two RTL devices | network | empty | `ambiguous: 2 RTL devices; not claiming` |
+| blah2 uses an RTL radio (KrakenSDR) | network | empty | `blah2 uses an RTL radio (Kraken); not claiming` |
 | Kernel driver holds the dongle and detach fails | network | empty | `blocked by dvb_usb_rtl28xxu` |
 | readsb stops writing | network within 5 s | stale, then empty | `local stale` |
 | First upstream empty, hanging or failing | second upstream | (unchanged) | which source failed, and why |
@@ -287,8 +322,9 @@ a blah2-arm change for no functional gain.
 ## Not in scope
 
 These are deliberately left out to keep this simple:
-- Merging local and network data per aircraft. Whole-source switching only;
-  testing will show whether that is enough.
+- Merging local and network data per aircraft, for now. Testing has shown
+  that whole-source switching is **not** enough once a short-range dongle is
+  live (see open question 9), so a merge is being designed separately.
 - MLAT, feeding ADSBHub or adsb.lol, gRPC, and fusion per field group (the
   adsb-service target design).
 - Showing network aircraft on the map.
@@ -299,12 +335,12 @@ These are deliberately left out to keep this simple:
 
 ## Open questions
 
-1. **Dead antenna vs empty sky.** With a dongle claimed, should "readsb
-   running but no messages from the dongle for N minutes" count as unhealthy
-   and fall back to the network? The external receiver already has a
-   20 s silence rule. It is simple to add, but N needs data. Decide after measuring.
-2. **Gain.** readsb's default, a fixed value, or adaptive. Decide from the
-   measurement below.
+1. **Dead antenna vs empty sky.** v0.2 applies the 20 s silence rule to the
+   dongle too, so both fall back to the network, which is the safe outcome.
+   Whether a dead antenna also needs its own alarm (a dongle silent for hours
+   while the network shows aircraft nearby) waits for measurement.
+2. **Gain.** v0.2 uses readsb's default for the dongle. A fixed value or
+   adaptive gain waits for the measurement below.
 3. **Port for the HTTP output.** Proposal: `127.0.0.1:8079` on the host, so
    blah2-api, on the host network, reaches it at `localhost:8079`.
 4. **The adsb2dd container.** Only blah2-api's diagnostic endpoint uses it.
@@ -331,6 +367,17 @@ These are deliberately left out to keep this simple:
    tier 4 needs a much slower poll (or an API key). The shadow runs record
    every 429, so decide from their data.
 
+9. **Whole-source switching hides the network's aircraft.** On a lab node
+   (2026-12-20) the dongle heard 4-9 aircraft with positions, out to about
+   105 km. adsb.lol had about 150 within 120 nm, and none beyond 100 km was
+   heard by the dongle. While local is live, the network is not asked, so
+   blah2-api would get the dongle's handful instead. The likely answer is a
+   per-aircraft merge: local entries where the dongle hears an aircraft, the
+   network for the rest, with each network `seen_pos` shifted so that
+   `now - seen_pos` stays the true position time. That needs a cloud source
+   that allows continuous polling, which adsb.retina.fm does when it is up.
+   Being designed separately; until then, whole-source switching stays.
+
 ## Build order
 
 1. **v0.1, parity with today.** readsb with the external receiver only (no
@@ -343,10 +390,18 @@ These are deliberately left out to keep this simple:
    adsb.lol directly.
 3. **Cutover.** A retina-node release adds the service and migrates
    `truth.adsb.tar1090` and `tar1090.adsb_source`. tar1090 is left as it is.
-4. **The dongle.** The claim rule, USB access and auto-detach. Before this,
-   measure a dongle on a lab node for an hour against adsb.lol (aircraft
-   count, range, message rate) with the kernel driver left in place, to prove
-   auto-detach works inside a container. That settles open questions 1 and 2.
+4. **The dongle.** The claim rule, USB access and auto-detach. Built in v0.2
+   and tested on a lab node's real dongle (2026-12-20) with the kernel driver
+   in place:
+   - **Claim and detach:** the claim rule chose it, auto-detach took it from
+     the TV driver inside an unprivileged container, and readsb was serving it
+     as `local` within about 15 s.
+   - **Crash recovery:** after readsb was killed, it reopened the dongle within
+     6 s.
+   - **Reception:** 10-50 messages a second, 4-9 aircraft with positions,
+     median range about 40 km.
+   - **Still untested on hardware:** plugging and unplugging (only against a
+     fake sysfs), and the `blocked` state.
 5. **tar1090 goes back to the stock image**, reading the Beast port.
    tar1090-node is retired.
 6. **Stage 3: LAN publishing.**
