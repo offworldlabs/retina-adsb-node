@@ -1,6 +1,6 @@
 [project]
 name = "retina-adsb-node"
-version = "0.1.1"
+version = "0.2.0"
 description = "Single source of ADS-B truth on a RETINA node"
 requires-python = ">=3.12"
 dependencies = ["pyyaml>=6.0"]

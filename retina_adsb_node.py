@@ -1,8 +1,8 @@
 """retina-adsb-node: the single source of ADS-B truth on a RETINA node.
 
-Runs readsb on the node's local receivers, falls back to network sources when
-no local receiver is live, and serves one aircraft.json for blah2-api plus a
-/health report. The rules, and the reasons behind each one, are in
+Runs readsb on the node's local receivers (a user's own receiver and the USB
+dongle), falls back to network sources when no local receiver is live, and
+serves one aircraft.json for blah2-api plus a /health report. The rules, and the reasons behind each one, are in
 docs/DESIGN.md.
 
 Invariants a future editor must keep:
@@ -13,6 +13,9 @@ Invariants a future editor must keep:
   now - seen_pos.
 - A source that answers empty, garbage or nothing moves selection on to the
   next one. Empty is only reported when every network source answered empty.
+- The dongle is claimed only when the choice is unambiguous: exactly one RTL
+  device, and blah2 not using an RTL radio. readsb runs with
+  --device-type=none otherwise, so it never opens a radio we did not claim.
 """
 
 from __future__ import annotations
@@ -22,6 +25,7 @@ import http.client
 import json
 import logging
 import math
+import os
 import signal
 import subprocess
 import threading
@@ -35,7 +39,7 @@ from urllib.parse import urlsplit
 
 import yaml
 
-__version__ = "0.1.1"
+__version__ = "0.2.0"
 
 log = logging.getLogger("retina-adsb-node")
 
@@ -64,6 +68,12 @@ READSB_RESTART_DELAY_S = 5.0
 RATE_LIMIT_DEFAULT_S = 10.0
 RATE_LIMIT_MAX_S = 600.0
 
+DONGLE_SCAN_S = 5.0
+# USB ids of RTL2832U dongles, the fleet-standard ADS-B receiver.
+RTL_USB_IDS = frozenset({("0bda", "2832"), ("0bda", "2838")})
+# The kernel's TV-tuner driver binds these dongles; librtlsdr detaches it.
+KERNEL_TV_DRIVER = "dvb_usb_rtl28xxu"
+
 
 # --------------------------------------------------------------------------
 # Settings
@@ -88,6 +98,10 @@ class Settings:
     upstreams: tuple[str, ...] = DEFAULT_UPSTREAMS
     radius_nm: float = DEFAULT_RADIUS_NM
     location: tuple[float, float] | None = None
+    # adsb.device: None claims by the rule, "off" never claims, anything else is
+    # the serial number of the one dongle to claim.
+    device: str | None = None
+    blah2_capture: str | None = None  # blah2's capture.device.type
     notes: tuple[str, ...] = ()
 
 
@@ -147,6 +161,26 @@ def _upstreams(value: object, notes: list[str]) -> tuple[str, ...]:
     return tuple(cleaned)
 
 
+def _device(value: object, notes: list[str]) -> str | None:
+    if value is None or value == "" or value == "auto":
+        return None
+    if not isinstance(value, str) or not value or any(c.isspace() or not c.isprintable() or c in ",\"'" for c in value):
+        notes.append(f"device {value!r} is not 'off' or a serial number; claiming by the rule")
+        return None
+    return value
+
+
+def _blah2_capture(config: dict) -> str | None:
+    value = _section(_section(config, "capture"), "device").get("type")
+    return value if isinstance(value, str) else None
+
+
+def blah2_uses_rtl(capture_type: str | None) -> bool:
+    """True for blah2 capture types built on RTL chips (the KrakenSDR is five of them)."""
+    kind = (capture_type or "").lower()
+    return kind == "kraken" or "rtl" in kind
+
+
 def settings_from_config(config: object) -> Settings:
     """Build Settings from a merged config.yml. Never raises: bad values become notes."""
     config = config if isinstance(config, dict) else {}
@@ -158,6 +192,7 @@ def settings_from_config(config: object) -> Settings:
             "network": adsb.get("network", True),
             "upstreams": adsb.get("upstreams", DEFAULT_UPSTREAMS),
             "radius": adsb.get("radius_nm", DEFAULT_RADIUS_NM),
+            "device": adsb.get("device"),
         }
     else:
         # A node whose retina-node release predates the adsb: block. Read the
@@ -169,6 +204,7 @@ def settings_from_config(config: object) -> Settings:
             "network": legacy.get("adsblol_fallback", True),
             "upstreams": legacy.get("adsb_upstreams", DEFAULT_UPSTREAMS),
             "radius": legacy.get("adsblol_radius", DEFAULT_RADIUS_NM),
+            "device": None,
         }
         notes.append("no adsb: block; using the legacy tar1090: settings")
 
@@ -194,6 +230,8 @@ def settings_from_config(config: object) -> Settings:
         upstreams=_upstreams(values["upstreams"], notes),
         radius_nm=radius,
         location=_location(config),
+        device=_device(values["device"], notes),
+        blah2_capture=_blah2_capture(config),
         notes=tuple(notes),
     )
 
@@ -296,7 +334,66 @@ def fetch_v2(url: str, timeout: float = SOURCE_TIMEOUT_S, max_bytes: int = MAX_B
 # --------------------------------------------------------------------------
 
 
-def readsb_command(settings: Settings, binary: str, json_dir: Path, beast_port: int, bind: str) -> list[str]:
+@dataclass(frozen=True)
+class RtlDevice:
+    name: str  # sysfs name, e.g. "3-1"
+    usb_id: str  # vendor:product
+    serial: str | None
+    driver: str | None  # kernel driver bound to its first interface, if any
+
+
+def _read(path: Path) -> str | None:
+    try:
+        return path.read_text().strip()
+    except OSError:
+        return None
+
+
+def scan_rtl(sysfs: Path) -> list[RtlDevice]:
+    """The RTL2832U dongles attached, from /sys/bus/usb/devices."""
+    try:
+        entries = sorted(sysfs.iterdir())
+    except OSError:
+        return []
+    devices = []
+    for entry in entries:
+        if ":" in entry.name:  # an interface, not a device
+            continue
+        vendor, product = _read(entry / "idVendor"), _read(entry / "idProduct")
+        if (vendor, product) not in RTL_USB_IDS:
+            continue
+        driver = None
+        for interface in sorted(entry.glob(f"{entry.name}:*")):
+            link = interface / "driver"
+            if link.is_symlink():
+                driver = Path(os.readlink(link)).name
+                break
+        devices.append(RtlDevice(entry.name, f"{vendor}:{product}", _read(entry / "serial"), driver))
+    return devices
+
+
+def choose_dongle(devices: list[RtlDevice], settings: Settings) -> tuple[RtlDevice | None, str | None, str]:
+    """Apply the claim rule. Returns (device, readsb --device value, state)."""
+    if settings.device == "off":
+        return None, None, "turned off (adsb.device: off)"
+    if settings.device:
+        for device in devices:
+            if device.serial == settings.device:
+                return device, settings.device, f"claimed {device.name} by serial (adsb.device)"
+        return None, None, f"adsb.device {settings.device!r} is not attached"
+    if not devices:
+        return None, None, "no RTL device"
+    if blah2_uses_rtl(settings.blah2_capture):
+        return None, None, f"blah2 uses an RTL radio ({settings.blah2_capture}); not claiming"
+    if len(devices) > 1:
+        return None, None, f"ambiguous: {len(devices)} RTL devices; not claiming"
+    # Exactly one RTL device, so librtlsdr's index 0 is it.
+    return devices[0], "0", f"claimed {devices[0].name}"
+
+
+def readsb_command(
+    settings: Settings, binary: str, json_dir: Path, beast_port: int, bind: str, device: str | None = None
+) -> list[str]:
     command = [
         binary,
         "--net",
@@ -312,6 +409,9 @@ def readsb_command(settings: Settings, binary: str, json_dir: Path, beast_port: 
         command += [f"--lat={lat}", f"--lon={lon}"]
     if settings.receiver:
         command.append(f"--net-connector={settings.receiver.connector()}")
+    # Always explicit: readsb built with RTL-SDR support would otherwise open
+    # whatever RTL device it finds, including one we chose not to claim.
+    command += ["--device-type=rtlsdr", f"--device={device}"] if device is not None else ["--device-type=none"]
     return command
 
 
@@ -323,9 +423,9 @@ def loggable(command: list[str]) -> str:
 
 
 class Readsb:
-    """Keeps one readsb process running, restarting it if it exits."""
+    """Keeps one readsb process running, restarting it if it exits. No command: nothing runs."""
 
-    def __init__(self, command: list[str]):
+    def __init__(self, command: list[str] | None):
         self.command = command
         self.process: subprocess.Popen | None = None
         self.restarts = 0
@@ -334,8 +434,15 @@ class Readsb:
     def running(self) -> bool:
         return self.process is not None and self.process.poll() is None
 
+    def set_command(self, command: list[str] | None) -> None:
+        """Switch to a new command (the dongle was claimed or released). Not counted as a restart."""
+        if command == self.command:
+            return
+        self.stop()
+        self.command, self.process, self._next_start = command, None, 0.0
+
     def supervise(self) -> None:
-        if self.running():
+        if self.command is None or self.running():
             return
         if self.process is not None:
             log.warning("readsb exited with %s", self.process.returncode)
@@ -387,11 +494,28 @@ class NetworkResult:
 class Selector:
     """Chooses one source each tick and publishes it. tick() runs on one background thread."""
 
-    def __init__(self, settings: Settings, json_dir: Path, readsb: Readsb | None = None, fetch=fetch_v2):
+    def __init__(
+        self,
+        settings: Settings,
+        json_dir: Path,
+        readsb: Readsb | None = None,
+        fetch=fetch_v2,
+        sysfs: Path | None = None,
+        make_command=None,
+    ):
         self.settings = settings
         self.json_dir = json_dir
         self.readsb = readsb
         self.fetch = fetch
+        # Dongle scanning runs only with both: the USB sysfs directory to scan,
+        # and make_command(device) to build readsb's command (None: no readsb).
+        self.sysfs = sysfs
+        self.make_command = make_command
+        self.dongle: RtlDevice | None = None
+        self.dongle_state = "not scanned" if sysfs else "scanning off"
+        self.rtl_devices: list[RtlDevice] = []
+        self._last_scan: float | None = None
+        self._restarts_at_claim = 0
         self.upstreams = [UpstreamState(base) for base in settings.upstreams]
         self.network_result: NetworkResult | None = None
         self._last_network_attempt: float | None = None
@@ -402,12 +526,39 @@ class Selector:
         self._health: dict = {}
         self.tick()
 
+    # -- dongle -----------------------------------------------------------
+
+    def _scan_dongle(self) -> None:
+        if self.sysfs is None or self.make_command is None:
+            return
+        if self._last_scan is not None and time.monotonic() - self._last_scan < DONGLE_SCAN_S:
+            return
+        self._last_scan = time.monotonic()
+        self.rtl_devices = scan_rtl(self.sysfs)
+        device, device_arg, state = choose_dongle(self.rtl_devices, self.settings)
+        if (device and device.name) != (self.dongle and self.dongle.name):
+            log.info("dongle: %s", state)
+            if self.readsb is not None:
+                self._restarts_at_claim = self.readsb.restarts
+        self.dongle, self.dongle_state = device, state
+        if self.readsb is not None:
+            self.readsb.set_command(self.make_command(device_arg))
+        # The TV driver still bound and readsb exiting means auto-detach failed.
+        if (
+            device is not None
+            and device.driver == KERNEL_TV_DRIVER
+            and self.readsb is not None
+            and self.readsb.restarts > self._restarts_at_claim
+        ):
+            self.dongle_state = f"blocked by {KERNEL_TV_DRIVER}"
+
     # -- local ------------------------------------------------------------
 
     def _local(self) -> tuple[dict | None, str]:
         """Returns (readsb payload, state). A payload is returned only when local is live."""
         s = self.settings
-        if s.receiver is None:
+        self._scan_dongle()
+        if s.receiver is None and self.dongle is None:
             return None, f"receiver invalid: {s.receiver_error}" if s.receiver_error else "no local receiver"
         if self.readsb is not None:
             self.readsb.supervise()
@@ -515,6 +666,14 @@ class Selector:
                     "running": self.readsb.running() if self.readsb else False,
                     "restarts": self.readsb.restarts if self.readsb else 0,
                 },
+                "dongle": {
+                    "state": self.dongle_state,
+                    "claimed": self.dongle.name if self.dongle else None,
+                    "rtl_devices": [
+                        {"usb": d.name, "id": d.usb_id, "serial": d.serial, "driver": d.driver}
+                        for d in self.rtl_devices
+                    ],
+                },
             },
             "network": {
                 "enabled": self.settings.network,
@@ -596,6 +755,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--readsb", default="readsb", help="readsb binary")
     parser.add_argument("--beast-port", type=int, default=30005)
     parser.add_argument("--beast-bind", default="127.0.0.1")
+    parser.add_argument(
+        "--usb-sysfs", type=Path, default=Path("/sys/bus/usb/devices"), help="where to look for dongles"
+    )
     parser.add_argument("--check-config", action="store_true", help="print the settings read from --config and exit")
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args(argv)
@@ -613,6 +775,9 @@ def main(argv: list[str] | None = None) -> int:
                     "upstreams": settings.upstreams,
                     "radius_nm": settings.radius_nm,
                     "location_set": settings.location is not None,
+                    "device": settings.device,
+                    "blah2_capture": settings.blah2_capture,
+                    "blah2_uses_rtl": blah2_uses_rtl(settings.blah2_capture),
                     "notes": settings.notes,
                 },
                 indent=2,
@@ -622,11 +787,14 @@ def main(argv: list[str] | None = None) -> int:
     for note in settings.notes:
         log.warning("config: %s", note)
 
-    readsb = None
-    if settings.receiver:
-        command = readsb_command(settings, args.readsb, args.json_dir, args.beast_port, args.beast_bind)
-        readsb = Readsb(command)
-    selector = Selector(settings, args.json_dir, readsb)
+    def make_command(device: str | None) -> list[str] | None:
+        # readsb runs while there is something for it to read: a receiver, a dongle, or both.
+        if settings.receiver is None and device is None:
+            return None
+        return readsb_command(settings, args.readsb, args.json_dir, args.beast_port, args.beast_bind, device)
+
+    readsb = Readsb(None)
+    selector = Selector(settings, args.json_dir, readsb, sysfs=args.usb_sysfs, make_command=make_command)
 
     host, _, port = args.listen.rpartition(":")
     server = ThreadingHTTPServer((host, int(port)), make_handler(selector))
@@ -651,8 +819,7 @@ def main(argv: list[str] | None = None) -> int:
     signal.signal(signal.SIGINT, shutdown)
     log.info("serving on http://%s:%s", host, port)
     server.serve_forever()
-    if readsb:
-        readsb.stop()
+    readsb.stop()
     return 0
 
 

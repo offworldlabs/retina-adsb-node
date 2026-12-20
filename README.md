@@ -16,8 +16,12 @@ The design, and the reason for each rule, is in [docs/DESIGN.md](docs/DESIGN.md)
 
 ## Status
 
-**v0.1:** an external receiver plus the two network sources. That is the same
-set of sources a node has today. The USB dongle comes next.
+**v0.2:** the USB dongle, an external receiver and the two network sources.
+
+- **v0.1** (released) has the external receiver and the two network sources,
+  the same set of sources a node has today.
+- **v0.2** adds the dongle. It is claimed only when exactly one RTL2832U is
+  attached and blah2 is not using an RTL radio. Tested on a real dongle.
 
 ## What it serves
 
@@ -43,6 +47,7 @@ adsb:
   network: true     # use the network sources when no local receiver is live
   upstreams: ["https://adsb.retina.fm", "https://api.adsb.lol"]
   radius_nm: 40
+  device: ""        # dongle: empty = claim by the rule, "off" = never, or a dongle serial
 ```
 
 - **Without an `adsb:` block**, today's `tar1090:` settings are read instead.
@@ -58,13 +63,18 @@ python retina_adsb_node.py --check-config --config /path/to/config.yml
 ## Running
 
 ```bash
-docker run --network host -v /data/retina-node/config/config.yml:/config/config.yml:ro \
+docker run --network host -v /data/retina-node/config:/config:ro \
+  -v /dev/bus/usb:/dev/bus/usb --device-cgroup-rule='c 189:* rmw' \
   --tmpfs /run/readsb ghcr.io/offworldlabs/retina-adsb-node:<tag>
 ```
 
-Use host networking, so that `127.0.0.1` in a receiver address means the node.
-Options: `--listen`, `--beast-port`, `--beast-bind` (default `127.0.0.1`),
-`--verbose`. See `--help`.
+- **Host networking**, so that `127.0.0.1` in a receiver address means the node.
+- **The USB mount and device rule** let readsb open a dongle, including one
+  plugged in after the container started. Without them the dongle is still
+  seen, but readsb cannot open it. Not `--privileged`.
+- Options: `--listen`, `--beast-port`, `--beast-bind` (default `127.0.0.1`),
+  `--usb-sysfs`, `--verbose`. See `--help`.
+- To check a dongle from inside the container: `docker exec <name> rtl_test -t`.
 
 ## Development
 
