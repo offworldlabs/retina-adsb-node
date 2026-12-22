@@ -57,7 +57,7 @@ adsb:
 To print what a config resolves to:
 
 ```bash
-python retina_adsb_node.py --check-config --config /path/to/config.yml
+python -m retina_adsb_node --check-config --config /path/to/config.yml
 ```
 
 ## Running

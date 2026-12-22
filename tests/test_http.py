@@ -8,7 +8,7 @@ from http.server import ThreadingHTTPServer
 
 import pytest
 
-from retina_adsb_node import make_handler
+from retina_adsb_node.server import make_handler
 
 
 class StubSelector:

@@ -8,20 +8,11 @@ from pathlib import Path
 
 import pytest
 
-import retina_adsb_node
-from retina_adsb_node import (
-    KERNEL_TV_DRIVER,
-    Readsb,
-    Receiver,
-    RtlDevice,
-    Selector,
-    Settings,
-    blah2_uses_rtl,
-    choose_dongle,
-    readsb_command,
-    scan_rtl,
-    settings_from_config,
-)
+from retina_adsb_node import selector as selector_module
+from retina_adsb_node.dongle import KERNEL_TV_DRIVER, RtlDevice, choose_dongle, scan_rtl
+from retina_adsb_node.readsb import Readsb, readsb_command
+from retina_adsb_node.selector import Selector
+from retina_adsb_node.settings import Receiver, Settings, blah2_uses_rtl, settings_from_config
 
 RECEIVER = Receiver("192.168.1.50", 30005, "beast_in")
 
@@ -83,7 +74,7 @@ def make_command(settings):
 
 
 def dongle_selector(tmp_path, sysfs, settings, monkeypatch):
-    monkeypatch.setattr(retina_adsb_node, "DONGLE_SCAN_S", 0)
+    monkeypatch.setattr(selector_module, "DONGLE_SCAN_S", 0)
     readsb = FakeReadsb()
     json_dir = tmp_path / "json"
     json_dir.mkdir()
@@ -255,7 +246,7 @@ def test_the_tv_driver_holding_the_dongle_while_readsb_fails_is_reported(tmp_pat
 
 def test_scanning_is_throttled(tmp_path, sysfs, monkeypatch):
     s, readsb, _ = dongle_selector(tmp_path, sysfs, Settings(upstreams=()), monkeypatch)
-    monkeypatch.setattr(retina_adsb_node, "DONGLE_SCAN_S", 60)
+    monkeypatch.setattr(selector_module, "DONGLE_SCAN_S", 60)
     plug(sysfs, "1-2")
     s.tick()
     assert s.dongle is None  # not rescanned yet

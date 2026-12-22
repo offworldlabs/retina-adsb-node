@@ -6,8 +6,10 @@ from pathlib import Path
 
 from conftest import AIRCRAFT, v2
 
-import retina_adsb_node
-from retina_adsb_node import Receiver, Selector, Settings, loggable, readsb_command
+from retina_adsb_node import selector as selector_module
+from retina_adsb_node.readsb import loggable, readsb_command
+from retina_adsb_node.selector import Selector
+from retina_adsb_node.settings import Receiver, Settings
 
 RECEIVER = Receiver("192.168.1.50", 30005, "beast_in")
 
@@ -52,7 +54,7 @@ def test_stale_readsb_output_falls_back_to_the_network(tmp_path, upstream):
 
 
 def test_a_silent_receiver_falls_back_to_the_network(tmp_path, upstream, monkeypatch):
-    monkeypatch.setattr(retina_adsb_node, "RECEIVER_SILENT_S", 0.2)
+    monkeypatch.setattr(selector_module, "RECEIVER_SILENT_S", 0.2)
     upstream.behaviours["net"] = ("json", v2([{"hex": "ffffff"}]))
     write_readsb(tmp_path, messages=100)
     s = local_selector(tmp_path, upstream)
@@ -104,4 +106,4 @@ def test_the_logged_command_leaves_out_the_location():
 
 
 def test_silence_matches_blah2_apis_match_age():
-    assert retina_adsb_node.RECEIVER_SILENT_S <= retina_adsb_node.NETWORK_MAX_AGE_S
+    assert selector_module.RECEIVER_SILENT_S <= selector_module.NETWORK_MAX_AGE_S

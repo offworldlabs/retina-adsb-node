@@ -5,19 +5,18 @@ import time
 import pytest
 from conftest import AIRCRAFT, v2
 
-from retina_adsb_node import (
-    NETWORK_MAX_AGE_S,
+from retina_adsb_node.network import (
     RATE_LIMIT_DEFAULT_S,
     RATE_LIMIT_MAX_S,
     SOURCE_TIMEOUT_S,
-    Selector,
-    Settings,
     SourceError,
     fetch_v2,
     retry_after,
     upstream_now,
     upstream_url,
 )
+from retina_adsb_node.selector import NETWORK_MAX_AGE_S, Selector
+from retina_adsb_node.settings import Settings
 
 LOCATION = (51.5, -0.1)
 
