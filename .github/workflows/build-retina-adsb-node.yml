@@ -91,10 +91,12 @@ jobs:
       - name: Smoke-test the image
         run: |
           IMAGE=retina-adsb-node:${{ inputs.tag }}
-          docker run --rm --entrypoint readsb "$IMAGE" --version | tee /tmp/readsb-version.txt
+          docker run --rm --entrypoint readsb "$IMAGE" --version
           # The dongle needs readsb built with RTL-SDR support, and librtlsdr
           # built with auto-detach so readsb can take it from the TV driver.
-          grep -q ENABLE_RTLSDR /tmp/readsb-version.txt
+          # readsb lists its build options in --help, not --version.
+          docker run --rm --entrypoint readsb "$IMAGE" --help > /tmp/readsb-help.txt 2>&1 || true
+          grep -q ENABLE_RTLSDR /tmp/readsb-help.txt
           docker run --rm --entrypoint sh "$IMAGE" -c 'grep -q "Detaching kernel driver" /usr/local/lib/librtlsdr.so.0'
           printf 'adsb:\n  receiver: 127.0.0.1,30005,beast_in\n' > /tmp/config.yml
           docker run --rm -v /tmp/config.yml:/config/config.yml:ro "$IMAGE" --check-config \
