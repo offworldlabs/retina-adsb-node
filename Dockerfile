@@ -41,9 +41,9 @@ RUN ldconfig
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY retina_adsb_node.py .
+COPY retina_adsb_node/ ./retina_adsb_node/
 
 # readsb writes aircraft.json here every second; mount a tmpfs over it.
 RUN mkdir -p /run/readsb
 
-ENTRYPOINT ["python", "/app/retina_adsb_node.py"]
+ENTRYPOINT ["python", "-m", "retina_adsb_node"]

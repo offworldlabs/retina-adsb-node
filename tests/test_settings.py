@@ -2,7 +2,7 @@
 
 import pytest
 
-from retina_adsb_node import (
+from retina_adsb_node.settings import (
     DEFAULT_RADIUS_NM,
     DEFAULT_UPSTREAMS,
     MAX_RADIUS_NM,
