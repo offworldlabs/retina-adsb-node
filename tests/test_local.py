@@ -21,7 +21,7 @@ def write_readsb(json_dir: Path, messages: int, age_s: float = 0.0, aircraft=AIR
 
 def local_selector(tmp_path, upstream=None, **overrides):
     upstreams = (upstream.base("net"),) if upstream else ()
-    settings = Settings(receiver=RECEIVER, upstreams=upstreams, location=(51.5, -0.1), **overrides)
+    settings = Settings(receivers=(RECEIVER,), upstreams=upstreams, location=(51.5, -0.1), **overrides)
     return Selector(settings, tmp_path)
 
 
@@ -84,7 +84,7 @@ def test_an_invalid_receiver_is_reported(tmp_path):
 
 
 def test_readsb_command():
-    settings = Settings(receiver=RECEIVER, location=(51.5, -0.1))
+    settings = Settings(receivers=(RECEIVER,), location=(51.5, -0.1))
     command = readsb_command(settings, "readsb", Path("/run/readsb"), 30005, "127.0.0.1")
     assert command[0] == "readsb"
     assert "--net" in command
@@ -97,7 +97,7 @@ def test_readsb_command():
 
 
 def test_the_logged_command_leaves_out_the_location():
-    settings = Settings(receiver=RECEIVER, location=(51.5, -0.1))
+    settings = Settings(receivers=(RECEIVER,), location=(51.5, -0.1))
     logged = loggable(readsb_command(settings, "readsb", Path("/run/readsb"), 30005, "127.0.0.1"))
     assert "51.5" not in logged
     assert "-0.1" not in logged
