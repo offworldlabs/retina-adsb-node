@@ -1,9 +1,9 @@
 # retina-adsb-node: one source of ADS-B truth per node
 
-Status: **draft for review**, 2026-12-20. v0.1 (the external receiver and the
+Status: **draft for review**, 2026-12-23. v0.1 (the external receiver and the
 network sources) is released and tested. v0.2 adds the USB dongle, tested on
-a real dongle. Open question 9 (merging per aircraft) is the next design
-question.
+a real dongle. v0.2.1 accepts every receiver string the old tar1090 image took.
+Open question 9 (merging per aircraft) is the next design question.
 
 ## The problem
 
@@ -140,6 +140,30 @@ USB access is through `/dev/bus/usb` plus a device rule
 passed to readsb as `--net-connector`, and readsb reconnects on its own if
 the receiver drops.
 
+It accepts every form the old tar1090 image passed to readsb, so a hand-edited
+setting that works today keeps working:
+- **Several receivers**, separated by `;`. Each becomes its own
+  `--net-connector`. A bad entry is left out with a note; the others are kept.
+- **readsb's failover form**, `host,port,protocol,failover-host,failover-port`.
+- **readsb's flag tokens** `silent_fail` and `uuid=<value>`, anywhere in the
+  entry.
+
+The protocol must be one of readsb's inputs (`beast_in`, `raw_in`, `sbs_in`,
+`sbs_in_mlat`, `sbs_in_prio`, `sbs_in_jaero`, `uat_in`, `planefinder_in`,
+`asterix_in`). An output protocol would make readsb send to the "receiver".
+
+**The Beast port is the node's own** on host networking. At startup the
+container checks whether it can listen on it:
+- **Free:** readsb serves Beast there. A receiver that points at that port on
+  a loopback address (or on `--beast-bind`), directly or as its failover,
+  would read our own output back in, so it is left out with a note.
+- **Held by another program** (a user's own decoder on the node): readsb runs
+  without Beast output rather than failing to start, and a loopback receiver
+  on that port is kept, because it is that program. `/health` notes it.
+
+The check runs once, at startup. A program that takes the port later gets the
+usual port conflict.
+
 It needs no detection: it is configured, or it is not. It counts as live while
 readsb's total message counter (`messages` in its `aircraft.json`) keeps
 rising. If the counter stops rising for 20 s, the receiver is `silent`. That
@@ -216,7 +240,8 @@ This is readsb's format, which blah2-api already reads:
 **`GET /health`** reports the same `selected`, `reason` and `age_s`, plus:
 - `ok`: true while a source is serving, or while every network source agrees
   the sky is empty. The HTTP status is 200 when `ok`, 503 otherwise.
-- `local`: the receiver address, its state (`no local receiver`,
+- `local`: the receiver addresses (`receivers`, a list), `beast_out` (the
+  `host:port` readsb serves Beast on, or null when the port was taken), its state (`no local receiver`,
   `receiver invalid: ...`, `readsb not running`, `no readsb output yet`,
   `readsb output stale`, `receiver silent`, `receiver live`), and readsb's
   running state and restart count. Under `dongle`: its state (`no RTL device`,
@@ -229,8 +254,9 @@ This is readsb's format, which blah2-api already reads:
   and `retry_in_s` while it is rate-limited.
 - `notes`: any config value that was ignored, and why.
 
-**Beast on TCP 30005** is readsb's own output, available while readsb runs.
-It carries only what the local receivers heard. Until stage 3 it is bound so
+**Beast on TCP 30005** is readsb's own output, available while readsb runs and
+the port was free at startup (see 1b). It carries only what the local
+receivers heard. Until stage 3 it is bound so
 that tar1090 can reach it but the LAN cannot (see open question 6).
 
 ### 4. Configuration
@@ -240,7 +266,7 @@ A new `adsb:` block in `default.yml`. It is a new block, so no node's
 
 ```yaml
 adsb:
-  receiver: ""      # external receiver "host,port,protocol"; empty = none
+  receiver: ""      # external receiver "host,port,protocol", ";" between several; empty = none
   network: true     # use the network sources when no local receiver is live
   upstreams: ["https://adsb.retina.fm", "https://api.adsb.lol"]
   radius_nm: 40     # clamped to 250
@@ -320,6 +346,8 @@ a blah2-arm change for no functional gain.
 | First upstream empty, second rate-limited | last good answer from the second, for up to 20 s | (unchanged) | `HTTP 429` and `retry_in_s` |
 | Every upstream fails | none | (unchanged) | `none` plus the errors |
 | No receiver location | local only | (unchanged) | `no location` |
+| Receiver set to our own Beast port, e.g. `127.0.0.1,30005,beast_in` | as if unset | (unchanged) | a note: `it is this container's own Beast output` |
+| Another program holds the Beast port | unchanged | empty | `beast_out: null`, a note: `Beast output off` |
 
 ## Not in scope
 

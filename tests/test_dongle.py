@@ -66,7 +66,7 @@ class FakeReadsb:
 
 def make_command(settings):
     def build(device):
-        if settings.receiver is None and device is None:
+        if not settings.receivers and device is None:
             return None
         return readsb_command(settings, "readsb", Path("/run/readsb"), 30005, "127.0.0.1", device)
 
@@ -172,7 +172,7 @@ def test_a_bad_device_value_is_a_note():
 def test_readsb_opens_the_claimed_dongle_and_no_other():
     with_dongle = readsb_command(Settings(), "readsb", Path("/run/readsb"), 30005, "127.0.0.1", "0")
     assert with_dongle[-2:] == ["--device-type=rtlsdr", "--device=0"]
-    without = readsb_command(Settings(receiver=RECEIVER), "readsb", Path("/run/readsb"), 30005, "127.0.0.1")
+    without = readsb_command(Settings(receivers=(RECEIVER,)), "readsb", Path("/run/readsb"), 30005, "127.0.0.1")
     assert "--device-type=none" in without
     assert not any(arg.startswith("--device=") for arg in without)
 
@@ -186,7 +186,7 @@ def write_readsb(json_dir: Path, messages: int):
 
 
 def test_plugging_in_the_dongle_restarts_readsb_with_it_and_unplugging_without(tmp_path, sysfs, monkeypatch):
-    settings = Settings(receiver=RECEIVER, upstreams=())
+    settings = Settings(receivers=(RECEIVER,), upstreams=())
     s, readsb, _ = dongle_selector(tmp_path, sysfs, settings, monkeypatch)
     assert "--device-type=none" in readsb.command
     assert s.health()["local"]["dongle"]["state"] == "no RTL device"

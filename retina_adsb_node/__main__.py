@@ -6,7 +6,9 @@ import argparse
 import json
 import logging
 import signal
+import socket
 import threading
+from dataclasses import replace
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
@@ -14,12 +16,37 @@ from . import __doc__ as PACKAGE_DOC
 from .readsb import Readsb, readsb_command
 from .selector import Selector
 from .server import make_handler
-from .settings import blah2_uses_rtl, load_settings
+from .settings import Settings, blah2_uses_rtl, load_settings, without_self_loops
 
 log = logging.getLogger("retina-adsb-node")
 
 
 TICK_S = 1.0
+
+
+def port_free(bind: str, port: int) -> bool:
+    """True if we can listen on bind:port. Checked once at startup, before our readsb holds it."""
+    family = socket.AF_INET6 if ":" in bind else socket.AF_INET
+    with socket.socket(family, socket.SOCK_STREAM) as probe:
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            probe.bind((bind, port))
+        except OSError:
+            return False
+    return True
+
+
+def plan_beast(settings: Settings, bind: str, port: int) -> tuple[Settings, int | None, str | None]:
+    """Decide Beast output at startup. Returns (settings, readsb's Beast port or None, host:port for /health).
+
+    Host networking makes the Beast port the node's own. If another program on
+    the node holds it, run without Beast output rather than without truth, and a
+    loopback receiver on that port is that program, not a loop.
+    """
+    if port_free(bind, port):
+        return without_self_loops(settings, port, bind), port, f"{bind}:{port}"
+    note = f"Beast output off: {bind}:{port} is in use by another program"
+    return replace(settings, notes=settings.notes + (note,)), None, None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -45,7 +72,7 @@ def main(argv: list[str] | None = None) -> int:
         print(
             json.dumps(
                 {
-                    "receiver": settings.receiver.connector() if settings.receiver else None,
+                    "receivers": [r.connector() for r in settings.receivers],
                     "network": settings.network,
                     "upstreams": settings.upstreams,
                     "radius_nm": settings.radius_nm,
@@ -59,17 +86,20 @@ def main(argv: list[str] | None = None) -> int:
             )
         )
         return 0
+    settings, beast_port, beast_out = plan_beast(settings, args.beast_bind, args.beast_port)
     for note in settings.notes:
         log.warning("config: %s", note)
 
     def make_command(device: str | None) -> list[str] | None:
         # readsb runs while there is something for it to read: a receiver, a dongle, or both.
-        if settings.receiver is None and device is None:
+        if not settings.receivers and device is None:
             return None
-        return readsb_command(settings, args.readsb, args.json_dir, args.beast_port, args.beast_bind, device)
+        return readsb_command(settings, args.readsb, args.json_dir, beast_port, args.beast_bind, device)
 
     readsb = Readsb(None)
-    selector = Selector(settings, args.json_dir, readsb, sysfs=args.usb_sysfs, make_command=make_command)
+    selector = Selector(
+        settings, args.json_dir, readsb, sysfs=args.usb_sysfs, make_command=make_command, beast_out=beast_out
+    )
 
     host, _, port = args.listen.rpartition(":")
     server = ThreadingHTTPServer((host, int(port)), make_handler(selector))

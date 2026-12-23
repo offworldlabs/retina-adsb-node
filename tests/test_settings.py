@@ -8,7 +8,7 @@ from retina_adsb_node.settings import (
     MAX_RADIUS_NM,
     Receiver,
     load_settings,
-    parse_receiver,
+    parse_receivers,
     settings_from_config,
 )
 
@@ -17,7 +17,7 @@ SITED = {"location": {"rx": {"latitude": 51.5, "longitude": -0.1, "altitude": 30
 
 def test_empty_adsb_block_gives_defaults():
     s = settings_from_config({**SITED, "adsb": {}})
-    assert s.receiver is None
+    assert s.receivers == ()
     assert s.network is True
     assert s.upstreams == DEFAULT_UPSTREAMS
     assert s.radius_nm == DEFAULT_RADIUS_NM
@@ -37,7 +37,7 @@ def test_adsb_block_values_are_used():
             },
         }
     )
-    assert s.receiver == Receiver("192.168.1.50", 30005, "beast_in")
+    assert s.receivers == (Receiver("192.168.1.50", 30005, "beast_in"),)
     assert s.network is False
     assert s.upstreams == ("https://a.example", "https://b.example")
     assert s.radius_nm == 80
@@ -55,7 +55,7 @@ def test_without_an_adsb_block_the_legacy_tar1090_settings_are_read():
             },
         }
     )
-    assert s.receiver == Receiver("10.0.0.2", 30005, "beast_in")
+    assert s.receivers == (Receiver("10.0.0.2", 30005, "beast_in"),)
     assert s.radius_nm == 120
     assert s.upstreams == DEFAULT_UPSTREAMS
     assert any("legacy" in n for n in s.notes)
@@ -63,7 +63,7 @@ def test_without_an_adsb_block_the_legacy_tar1090_settings_are_read():
 
 def test_the_adsb_block_wins_over_legacy_settings():
     s = settings_from_config({"adsb": {}, "tar1090": {"adsb_source": "10.0.0.2,30005,beast_in"}})
-    assert s.receiver is None
+    assert s.receivers == ()
 
 
 @pytest.mark.parametrize(
@@ -83,19 +83,19 @@ def test_the_adsb_block_wins_over_legacy_settings():
     ],
 )
 def test_bad_receivers_are_rejected(value):
-    receiver, error = parse_receiver(value)
-    assert receiver is None
-    assert error
+    receivers, errors = parse_receivers(value)
+    assert receivers == ()
+    assert errors
 
 
 def test_empty_receiver_is_not_an_error():
-    assert parse_receiver("") == (None, None)
-    assert parse_receiver(None) == (None, None)
+    assert parse_receivers("") == ((), ())
+    assert parse_receivers(None) == ((), ())
 
 
 def test_a_bad_receiver_becomes_a_note_not_a_crash():
     s = settings_from_config({"adsb": {"receiver": "nonsense"}})
-    assert s.receiver is None
+    assert s.receivers == ()
     assert s.receiver_error
     assert any("receiver ignored" in n for n in s.notes)
 
@@ -146,11 +146,11 @@ def test_malformed_config_never_raises(config):
 
 def test_unreadable_config_file_gives_defaults_and_a_note(tmp_path):
     s = load_settings(tmp_path / "missing.yml")
-    assert s.receiver is None
+    assert s.receivers == ()
     assert s.notes
 
 
 def test_config_file_is_read(tmp_path):
     path = tmp_path / "config.yml"
     path.write_text("adsb:\n  receiver: 127.0.0.1,30005,beast_in\n")
-    assert load_settings(path).receiver == Receiver("127.0.0.1", 30005, "beast_in")
+    assert load_settings(path).receivers == (Receiver("127.0.0.1", 30005, "beast_in"),)
