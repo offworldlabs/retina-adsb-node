@@ -4,7 +4,7 @@ The single source of ADS-B truth on a RETINA node.
 
 It decodes the node's local receivers: a USB RTL-SDR dongle when one is
 plugged in, an external receiver the user already has, or both. It falls back
-to network sources (adsb.retina.fm, then api.adsb.lol) when no local receiver
+to network sources (adsb.fi, then adsb.retina.fm) when no local receiver
 is live. It publishes one `aircraft.json` that blah2-api matches radar
 detections against. Its status always says which source is in use, or that
 there is none.
@@ -25,6 +25,10 @@ The design, and the reason for each rule, is in [docs/DESIGN.md](docs/DESIGN.md)
 - **v0.2.1** accepts every receiver string the old tar1090 image took (`;`
   lists, readsb's failover form, `silent_fail` and `uuid=`), and handles the
   Beast port being taken or pointed back at itself.
+- **v0.2.2** uses adsb.fi as the first network source, in place of adsb.lol.
+
+Network aircraft data comes from [adsb.fi](https://adsb.fi). Its open data is
+for [personal, non-commercial use](https://github.com/adsbfi/opendata).
 
 ## What it serves
 
@@ -50,7 +54,7 @@ adsb:
                     # several: separate with ";". readsb's failover form and its
                     # silent_fail and uuid= tokens are accepted too.
   network: true     # use the network sources when no local receiver is live
-  upstreams: ["https://adsb.retina.fm", "https://api.adsb.lol"]
+  upstreams: ["https://opendata.adsb.fi/api", "https://adsb.retina.fm"]
   radius_nm: 40
   device: ""        # dongle: empty = claim by the rule, "off" = never, or a dongle serial
 ```

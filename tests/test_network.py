@@ -30,6 +30,15 @@ def test_url_shape():
     assert upstream_url("https://x", (51.5, -0.1), 40.0) == "https://x/v2/lat/51.5/lon/-0.1/dist/40"
 
 
+def test_adsb_fi_is_asked_on_its_v3_path():
+    url = upstream_url("https://opendata.adsb.fi/api", (51.5, -0.1), 40.0)
+    assert url == "https://opendata.adsb.fi/api/v3/lat/51.5/lon/-0.1/dist/40"
+
+
+def test_upstreams_get_a_rounded_location():
+    assert "/lat/51.48/lon/-0.12/" in upstream_url("https://x", (51.476852, -0.123456), 40.0)
+
+
 def test_fetch_returns_aircraft_and_the_upstreams_own_time(upstream):
     upstream.behaviours["a"] = ("json", v2(AIRCRAFT, now_ms=(time.time() - 4) * 1000))
     now, aircraft = fetch_v2(upstream_url(upstream.base("a"), LOCATION, 40))
@@ -49,8 +58,8 @@ def test_implausible_upstream_time_falls_back_to_the_request_time(offset_s):
     [
         (("status", 429), "HTTP 429"),
         (("raw", b"<html>rate limited</html>"), "not JSON"),
-        (("raw", b'{"msg": "rate limited"}'), "not an adsb.lol v2"),
-        (("raw", b'{"ac": "nope"}'), "not an adsb.lol v2"),
+        (("raw", b'{"msg": "rate limited"}'), "not a v2 envelope"),
+        (("raw", b'{"ac": "nope"}'), "not a v2 envelope"),
     ],
 )
 def test_unusable_answers_raise(upstream, behaviour, message):

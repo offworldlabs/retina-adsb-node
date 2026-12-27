@@ -3,6 +3,7 @@
 Status: **draft for review**, 2026-12-23. v0.1 (the external receiver and the
 network sources) is released and tested. v0.2 adds the USB dongle, tested on
 a real dongle. v0.2.1 accepts every receiver string the old tar1090 image took.
+v0.2.2 uses adsb.fi in place of adsb.lol.
 Open question 9 (merging per aircraft) is the next design question.
 
 ## The problem
@@ -43,8 +44,8 @@ local USB receiver is the standard hardware.
  USB RTL-SDR ─────────►│ readsb: decodes every local receiver   │── HTTP /data/aircraft.json ──► blah2-api
  external receiver ───►│   (dongle and/or external feed)        │── HTTP /health
                        │                                        │── Beast :30005 ──► tar1090 (stock image)
- adsb.retina.fm ──────►│ selector: local, or one network source │
- api.adsb.lol ────────►│   at a time, with honest status        │
+ adsb.fi ─────────────►│ selector: local, or one network source │
+ adsb.retina.fm ──────►│   at a time, with honest status        │
                        └────────────────────────────────────────┘
 ```
 
@@ -64,8 +65,8 @@ local USB receiver is the standard hardware.
   - **An external receiver** the user already has, possibly better than the
     dongle: a FlightAware box, their own readsb, or another node's dongle.
     It is set with one setting.
-- **Network sources** are someone else's processed data: adsb.retina.fm, then
-  api.adsb.lol.
+- **Network sources** are someone else's processed data: adsb.fi, then
+  adsb.retina.fm.
 
 **Both local receivers feed one readsb**, which decodes messages from either
 or both, as a decoder with several antennas does. A node that has only one of
@@ -178,8 +179,8 @@ One source serves at a time, in this order:
 | Order | Source | Selected when |
 |---|---|---|
 | 1 | Local (dongle and/or external receiver) | readsb is running, its `aircraft.json` was written in the last 5 s, and its message counter rose in the last 20 s |
-| 2 | adsb.retina.fm | it answered within its timeout with valid v2 JSON (`ac` is an array) |
-| 3 | api.adsb.lol | as above |
+| 2 | opendata.adsb.fi | it answered within its timeout with valid v2 JSON (`ac` is an array) |
+| 3 | adsb.retina.fm | as above |
 | none | (nothing) | no source qualifies |
 
 Rules:
@@ -203,9 +204,15 @@ Rules:
   position blah2-api will match. Then the source is `none`.
 - **A rate-limited source (HTTP 429) is not asked again until its
   `Retry-After`** (seconds form; 10 s without one; never more than 10 minutes).
-  adsb.lol rate-limits at about our polling rate: in the first shadow run it
-  answered 429, with `retry-after: 3`, to about 1 request in 7. Asking again
-  sooner only prolongs the limit.
+  adsb.fi allows 1 request a second per IP and sends no `Retry-After`, so a
+  429 from it means 10 s on the next source.
+- **adsb.fi comes first** (2026-12-27). In five areas it had 1.5 to 1.7 times
+  adsb.retina.fm's aircraft, with positions 1-3 s old against 4-10 s. It
+  replaced adsb.lol, which allows 500 requests a day per IP without a key. Its
+  position path is `/api/v3/`, with the same v2 envelope. Its terms are
+  personal, non-commercial use, with a credit and link wherever its data shows.
+- **Network sources get the node's location rounded to 2 decimals** (about
+  1 km). The query radius is far larger, and the exact site is not theirs.
 - Network sources need a receiver location (`location.rx`). Without one they
   are skipped and the status says so.
 
@@ -268,7 +275,7 @@ A new `adsb:` block in `default.yml`. It is a new block, so no node's
 adsb:
   receiver: ""      # external receiver "host,port,protocol", ";" between several; empty = none
   network: true     # use the network sources when no local receiver is live
-  upstreams: ["https://adsb.retina.fm", "https://api.adsb.lol"]
+  upstreams: ["https://opendata.adsb.fi/api", "https://adsb.retina.fm"]
   radius_nm: 40     # clamped to 250
   device: ""        # empty or "auto": the claim rule; "off": never claim; else a dongle serial
 ```
@@ -280,7 +287,9 @@ real user choice and safe to carry over.
 **Until a node's config has an `adsb:` block**, the container reads today's
 `tar1090:` settings instead (`adsb_source`, `adsblol_fallback`,
 `adsblol_radius`, `adsb_upstreams`). That way a shadow run and the first
-release behave as the node is configured now. Once the block exists, the old
+release behave as the node is configured now, with one exception: an
+`adsb_upstreams` equal to the old shipped list (adsb.retina.fm, api.adsb.lol)
+is a saved default, not a choice, so it means today's defaults. Once the block exists, the old
 keys are ignored.
 
 **Bad values never stop the container.** A value of the wrong type or format
@@ -390,12 +399,8 @@ These are deliberately left out to keep this simple:
    output, so they would show nothing for those users. Options: tell users to
    send Beast where their receiver offers it (most do), or have tar1090 read
    `aircraft.json` as well. Decide with the tar1090 work.
-8. **adsb.lol's daily allowance.** Its replies carry
-   `x-ratelimit-limit: 500, 500;w=86400`, which reads as 500 requests a day.
-   Polling every 3 s would use that in under half an hour, yet the remaining
-   count did not fall in step with our requests. If a daily cap is enforced,
-   tier 4 needs a much slower poll (or an API key). The shadow runs record
-   every 429, so decide from their data.
+8. **adsb.lol's daily allowance.** Closed: the cap of 500 requests a day is
+   enforced, so adsb.fi replaced adsb.lol (section 2).
 
 9. **Whole-source switching hides the network's aircraft.** On a lab node
    (2026-12-20) the dongle heard 4-9 aircraft with positions, out to about
@@ -405,7 +410,7 @@ These are deliberately left out to keep this simple:
    per-aircraft merge: local entries where the dongle hears an aircraft, the
    network for the rest, with each network `seen_pos` shifted so that
    `now - seen_pos` stays the true position time. That needs a cloud source
-   that allows continuous polling, which adsb.retina.fm does when it is up.
+   that allows continuous polling, which adsb.fi and adsb.retina.fm both do.
    Being designed separately; until then, whole-source switching stays.
 
 ## Build order

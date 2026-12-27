@@ -57,8 +57,14 @@ def test_without_an_adsb_block_the_legacy_tar1090_settings_are_read():
     )
     assert s.receivers == (Receiver("10.0.0.2", 30005, "beast_in"),)
     assert s.radius_nm == 120
+    # The old shipped list is a saved default, not a choice, so it becomes today's.
     assert s.upstreams == DEFAULT_UPSTREAMS
     assert any("legacy" in n for n in s.notes)
+
+
+def test_a_legacy_upstream_list_someone_chose_is_kept():
+    s = settings_from_config({"tar1090": {"adsb_upstreams": "https://api.adsb.lol"}})
+    assert s.upstreams == ("https://api.adsb.lol",)
 
 
 def test_the_adsb_block_wins_over_legacy_settings():
