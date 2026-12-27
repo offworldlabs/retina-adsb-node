@@ -81,9 +81,9 @@ aircraft** (section 2).
 Two processes in one container:
 - **readsb**, which runs while at least one local receiver is available.
 - **The selector**, a small Python package (`retina_adsb_node/`). It starts and
-  stops readsb, keeps the aircraft table (`table.py`) and serves the outputs. One module per
-  concern: `settings`, `network`, `dongle`, `readsb`, `selector`, `server`,
-  and `__main__` for the entry point (`python -m retina_adsb_node`).
+  stops readsb, keeps the aircraft table and serves the outputs. One module per
+  concern: `settings`, `network`, `dongle`, `readsb`, `table`, `selector`,
+  `server`, and `__main__` for the entry point (`python -m retina_adsb_node`).
 
 The container uses **host networking**, as blah2-api does. That way a
 receiver address of `127.0.0.1` means the node itself, not the inside of the
