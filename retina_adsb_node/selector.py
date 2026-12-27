@@ -60,8 +60,10 @@ class Selector:
         fetch=fetch_v2,
         sysfs: Path | None = None,
         make_command=None,
+        beast_out: str | None = None,
     ):
         self.settings = settings
+        self.beast_out = beast_out  # host:port readsb serves Beast on, None when off
         self.json_dir = json_dir
         self.readsb = readsb
         self.fetch = fetch
@@ -116,7 +118,7 @@ class Selector:
         """Returns (readsb payload, state). A payload is returned only when local is live."""
         s = self.settings
         self._scan_dongle()
-        if s.receiver is None and self.dongle is None:
+        if not s.receivers and self.dongle is None:
             return None, f"receiver invalid: {s.receiver_error}" if s.receiver_error else "no local receiver"
         if self.readsb is not None:
             self.readsb.supervise()
@@ -218,7 +220,8 @@ class Selector:
             **source,
             "aircraft": len(aircraft),
             "local": {
-                "receiver": self.settings.receiver.connector() if self.settings.receiver else None,
+                "receivers": [r.connector() for r in self.settings.receivers],
+                "beast_out": self.beast_out,
                 "state": local_state,
                 "readsb": {
                     "running": self.readsb.running() if self.readsb else False,

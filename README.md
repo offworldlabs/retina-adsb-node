@@ -22,6 +22,9 @@ The design, and the reason for each rule, is in [docs/DESIGN.md](docs/DESIGN.md)
   the same set of sources a node has today.
 - **v0.2** adds the dongle. It is claimed only when exactly one RTL2832U is
   attached and blah2 is not using an RTL radio. Tested on a real dongle.
+- **v0.2.1** accepts every receiver string the old tar1090 image took (`;`
+  lists, readsb's failover form, `silent_fail` and `uuid=`), and handles the
+  Beast port being taken or pointed back at itself.
 
 ## What it serves
 
@@ -29,7 +32,7 @@ The design, and the reason for each rule, is in [docs/DESIGN.md](docs/DESIGN.md)
 |---|---|
 | `GET /data/aircraft.json` | readsb-format aircraft for blah2-api, plus a `source` block saying where they came from. Query strings are ignored. |
 | `GET /health` | Which source is in use and why, and the state of every source. HTTP 200 while serving (or while every source agrees the sky is empty), 503 otherwise. |
-| TCP 30005 | Beast output from readsb: only what the local receivers heard. |
+| TCP 30005 | Beast output from readsb: only what the local receivers heard. Off, with a note in `/health`, if another program on the node already holds the port. |
 
 HTTP listens on `127.0.0.1:8079` by default.
 
@@ -44,6 +47,8 @@ location:
 
 adsb:
   receiver: ""      # external receiver "host,port,protocol", e.g. "192.168.1.50,30005,beast_in"
+                    # several: separate with ";". readsb's failover form and its
+                    # silent_fail and uuid= tokens are accepted too.
   network: true     # use the network sources when no local receiver is live
   upstreams: ["https://adsb.retina.fm", "https://api.adsb.lol"]
   radius_nm: 40

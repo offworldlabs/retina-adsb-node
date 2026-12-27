@@ -16,23 +16,17 @@ READSB_RESTART_DELAY_S = 5.0
 
 
 def readsb_command(
-    settings: Settings, binary: str, json_dir: Path, beast_port: int, bind: str, device: str | None = None
+    settings: Settings, binary: str, json_dir: Path, beast_port: int | None, bind: str, device: str | None = None
 ) -> list[str]:
-    command = [
-        binary,
-        "--net",
-        "--quiet",
-        f"--write-json={json_dir}",
-        "--write-json-every=1",
-        f"--net-bind-address={bind}",
-        f"--net-bo-port={beast_port}",
-        "--net-connector-delay=5",
-    ]
+    """beast_port None: no Beast output (the port belongs to another program on the node)."""
+    command = [binary, "--net", "--quiet", f"--write-json={json_dir}", "--write-json-every=1"]
+    if beast_port is not None:
+        command += [f"--net-bind-address={bind}", f"--net-bo-port={beast_port}"]
+    command.append("--net-connector-delay=5")
     if settings.location:
         lat, lon = settings.location
         command += [f"--lat={lat}", f"--lon={lon}"]
-    if settings.receiver:
-        command.append(f"--net-connector={settings.receiver.connector()}")
+    command += [f"--net-connector={r.connector()}" for r in settings.receivers]
     # Always explicit: readsb built with RTL-SDR support would otherwise open
     # whatever RTL device it finds, including one we chose not to claim.
     command += ["--device-type=rtlsdr", f"--device={device}"] if device is not None else ["--device-type=none"]

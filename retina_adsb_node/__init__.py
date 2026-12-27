@@ -18,4 +18,4 @@ Invariants a future editor must keep:
   --device-type=none otherwise, so it never opens a radio we did not claim.
 """
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"

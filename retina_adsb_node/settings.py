@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import yaml
@@ -18,23 +19,45 @@ MAX_RADIUS_NM = 250.0
 
 # readsb --net-connector input protocols. Output protocols would make readsb
 # send data to the "receiver" instead of reading from it.
-INPUT_PROTOCOLS = frozenset({"beast_in", "raw_in", "sbs_in", "sbs_in_jaero", "uat_in", "planefinder_in", "asterix_in"})
+INPUT_PROTOCOLS = frozenset(
+    {
+        "beast_in",
+        "raw_in",
+        "sbs_in",
+        "sbs_in_mlat",
+        "sbs_in_prio",
+        "sbs_in_jaero",
+        "uat_in",
+        "planefinder_in",
+        "asterix_in",
+    }
+)
 
 
 @dataclass(frozen=True)
 class Receiver:
+    """One readsb --net-connector: host,port,protocol[,failover-host,failover-port] plus readsb's flag tokens."""
+
     host: str
     port: int
     protocol: str
+    failover: tuple[str, int] | None = None
+    flags: tuple[str, ...] = ()  # "silent_fail" and "uuid=..." in the order given
 
     def connector(self) -> str:
-        return f"{self.host},{self.port},{self.protocol}"
+        parts = [self.host, str(self.port), self.protocol]
+        if self.failover:
+            parts += [self.failover[0], str(self.failover[1])]
+        return ",".join(parts + list(self.flags))
+
+    def addresses(self) -> tuple[tuple[str, int], ...]:
+        return ((self.host, self.port),) + ((self.failover,) if self.failover else ())
 
 
 @dataclass(frozen=True)
 class Settings:
-    receiver: Receiver | None = None
-    receiver_error: str | None = None
+    receivers: tuple[Receiver, ...] = ()
+    receiver_error: str | None = None  # every entry was invalid; partly invalid lists only add notes
     network: bool = True
     upstreams: tuple[str, ...] = DEFAULT_UPSTREAMS
     radius_nm: float = DEFAULT_RADIUS_NM
@@ -46,23 +69,86 @@ class Settings:
     notes: tuple[str, ...] = ()
 
 
-def parse_receiver(value: object) -> tuple[Receiver | None, str | None]:
-    """Parse "host,port,protocol". Returns (receiver, None) or (None, error); empty is (None, None)."""
-    if value is None or value == "":
-        return None, None
-    if not isinstance(value, str):
-        return None, "must be a string host,port,protocol"
-    parts = value.split(",")
-    if len(parts) != 3:
-        return None, "must be host,port,protocol"
-    host, port, protocol = (p.strip() for p in parts)
-    if not host or any(c.isspace() or not c.isprintable() or c in "\"'" for c in host):
+def _bad_text(value: str) -> bool:
+    return not value or any(c.isspace() or not c.isprintable() or c in "\"';," for c in value)
+
+
+def _port(value: str) -> int | None:
+    return int(value) if value.isdigit() and 1 <= int(value) <= 65535 else None
+
+
+def parse_receiver(value: str) -> tuple[Receiver | None, str | None]:
+    """Parse one entry the way readsb's --net-connector reads it. Returns (receiver, None) or (None, error)."""
+    flags, fields = [], []
+    for token in (t.strip() for t in value.split(",")):
+        # readsb accepts these two anywhere in the list.
+        if token == "silent_fail" or token.startswith("uuid="):
+            if token.startswith("uuid=") and _bad_text(token[5:]):
+                return None, "uuid= needs a value without spaces, quotes or commas"
+            flags.append(token)
+        else:
+            fields.append(token)
+    if len(fields) not in (3, 5):
+        return None, "must be host,port,protocol or host,port,protocol,failover-host,failover-port"
+    host, port, protocol = fields[:3]
+    if _bad_text(host):
         return None, "host is empty or contains spaces, quotes or control characters"
-    if not port.isdigit() or not 1 <= int(port) <= 65535:
+    if _port(port) is None:
         return None, "port must be a number from 1 to 65535"
     if protocol not in INPUT_PROTOCOLS:
         return None, f"protocol must be one of {', '.join(sorted(INPUT_PROTOCOLS))}"
-    return Receiver(host, int(port), protocol), None
+    failover = None
+    if len(fields) == 5:
+        if _bad_text(fields[3]):
+            return None, "failover host is empty or contains spaces, quotes or control characters"
+        if _port(fields[4]) is None:
+            return None, "failover port must be a number from 1 to 65535"
+        failover = (fields[3], _port(fields[4]))
+    return Receiver(host, _port(port), protocol, failover, tuple(flags)), None
+
+
+def parse_receivers(value: object) -> tuple[tuple[Receiver, ...], tuple[str, ...]]:
+    """Parse a receiver setting: one entry, or several separated by ';' as the old tar1090 image took them.
+
+    Returns (receivers, errors). Invalid entries are left out and each gets an error; empty is ((), ()).
+    """
+    if value is None or value == "":
+        return (), ()
+    if not isinstance(value, str):
+        return (), ("must be a string host,port,protocol",)
+    entries = [e.strip() for e in value.split(";") if e.strip()]
+    receivers, errors = [], []
+    for number, entry in enumerate(entries, 1):
+        receiver, error = parse_receiver(entry)
+        if receiver is None:
+            errors.append(f"entry {number}: {error}" if len(entries) > 1 else error)
+        elif receiver not in receivers:
+            receivers.append(receiver)
+    return tuple(receivers), tuple(errors)
+
+
+def _loopback(host: str, bind: str) -> bool:
+    if host.lower() in ("localhost", "ip6-localhost", "ip6-loopback") or host == bind:
+        return True
+    try:
+        address = ipaddress.ip_address(host.strip("[]"))
+    except ValueError:
+        return False
+    return address.is_loopback or address.is_unspecified
+
+
+def without_self_loops(settings: Settings, beast_port: int, beast_bind: str) -> Settings:
+    """Drop receivers that would read our own Beast output back in. Only call while we serve Beast on that port."""
+    kept, notes = [], list(settings.notes)
+    for receiver in settings.receivers:
+        if any(port == beast_port and _loopback(host, beast_bind) for host, port in receiver.addresses()):
+            notes.append(f"receiver {receiver.connector()} ignored: it is this container's own Beast output")
+        else:
+            kept.append(receiver)
+    if len(kept) == len(settings.receivers):
+        return settings
+    error = settings.receiver_error or (None if kept else "it is this container's own Beast output")
+    return replace(settings, receivers=tuple(kept), receiver_error=error, notes=tuple(notes))
 
 
 def _number(value: object) -> float | None:
@@ -149,9 +235,9 @@ def settings_from_config(config: object) -> Settings:
         }
         notes.append("no adsb: block; using the legacy tar1090: settings")
 
-    receiver, receiver_error = parse_receiver(values["receiver"])
-    if receiver_error:
-        notes.append(f"receiver ignored: {receiver_error}")
+    receivers, receiver_errors = parse_receivers(values["receiver"])
+    notes += [f"receiver ignored: {error}" for error in receiver_errors]
+    receiver_error = "; ".join(receiver_errors) if receiver_errors and not receivers else None
 
     network = values["network"]
     if not isinstance(network, bool):
@@ -165,7 +251,7 @@ def settings_from_config(config: object) -> Settings:
     radius = min(radius, MAX_RADIUS_NM)
 
     return Settings(
-        receiver=receiver,
+        receivers=receivers,
         receiver_error=receiver_error,
         network=network,
         upstreams=_upstreams(values["upstreams"], notes),
