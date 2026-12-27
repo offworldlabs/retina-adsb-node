@@ -1,4 +1,4 @@
-"""Network sources: fetch an adsb.lol v2 answer with a deadline, a size cap and 429 backoff."""
+"""Network sources: fetch a v2-format answer with a deadline, a size cap and 429 backoff."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import json
 import math
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from . import __version__
@@ -43,13 +44,21 @@ def retry_after(value: str | None) -> float:
     return min(seconds, RATE_LIMIT_MAX_S)
 
 
+# adsb.fi serves the v2 envelope from a v3 position path; its v2 one is deprecated.
+ADSB_FI_HOST = "opendata.adsb.fi"
+
+# Upstreams are third parties, so they get the node's position to about 1 km.
+LOCATION_DECIMALS = 2
+
+
 def _fmt(value: float) -> str:
     return str(int(value)) if float(value).is_integer() else repr(float(value))
 
 
 def upstream_url(base: str, location: tuple[float, float], radius_nm: float) -> str:
-    lat, lon = location
-    return f"{base}/v2/lat/{_fmt(lat)}/lon/{_fmt(lon)}/dist/{_fmt(radius_nm)}"
+    lat, lon = (round(value, LOCATION_DECIMALS) for value in location)
+    version = "v3" if urllib.parse.urlsplit(base).hostname == ADSB_FI_HOST else "v2"
+    return f"{base}/{version}/lat/{_fmt(lat)}/lon/{_fmt(lon)}/dist/{_fmt(radius_nm)}"
 
 
 def upstream_now(value: object, requested_at: float) -> float:
@@ -68,7 +77,7 @@ def upstream_now(value: object, requested_at: float) -> float:
 
 
 def fetch_v2(url: str, timeout: float = SOURCE_TIMEOUT_S, max_bytes: int = MAX_BODY_BYTES) -> tuple[float, list[dict]]:
-    """Fetch an adsb.lol v2 response. Returns (now, aircraft) or raises SourceError.
+    """Fetch a v2-format response. Returns (now, aircraft) or raises SourceError.
 
     The read has an overall deadline and a size cap, so a slow-dripping or
     endless upstream fails rather than holding the refresh.
@@ -98,6 +107,6 @@ def fetch_v2(url: str, timeout: float = SOURCE_TIMEOUT_S, max_bytes: int = MAX_B
     except ValueError:
         raise SourceError("response is not JSON") from None
     if not isinstance(data, dict) or not isinstance(data.get("ac"), list):
-        raise SourceError("response is not an adsb.lol v2 envelope")
+        raise SourceError("response is not a v2 envelope")
     aircraft = [a for a in data["ac"] if isinstance(a, dict) and isinstance(a.get("hex"), str)]
     return upstream_now(data.get("now"), requested_at), aircraft

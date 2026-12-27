@@ -13,7 +13,10 @@ import yaml
 log = logging.getLogger("retina-adsb-node")
 
 
-DEFAULT_UPSTREAMS = ("https://adsb.retina.fm", "https://api.adsb.lol")
+DEFAULT_UPSTREAMS = ("https://opendata.adsb.fi/api", "https://adsb.retina.fm")
+# What retina-node shipped as tar1090.adsb_upstreams. Nodes hold a saved copy of
+# it that nobody chose, so it means "the defaults".
+OLD_SHIPPED_UPSTREAMS = "https://adsb.retina.fm,https://api.adsb.lol"
 DEFAULT_RADIUS_NM = 40.0
 MAX_RADIUS_NM = 250.0
 
@@ -226,10 +229,11 @@ def settings_from_config(config: object) -> Settings:
         # settings it has today so a shadow run and the first cutover behave
         # as that node is configured.
         legacy = _section(config, "tar1090")
+        saved = legacy.get("adsb_upstreams", DEFAULT_UPSTREAMS)
         values = {
             "receiver": legacy.get("adsb_source"),
             "network": legacy.get("adsblol_fallback", True),
-            "upstreams": legacy.get("adsb_upstreams", DEFAULT_UPSTREAMS),
+            "upstreams": DEFAULT_UPSTREAMS if saved == OLD_SHIPPED_UPSTREAMS else saved,
             "radius": legacy.get("adsblol_radius", DEFAULT_RADIUS_NM),
             "device": None,
         }
