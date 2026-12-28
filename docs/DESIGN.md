@@ -1,10 +1,10 @@
 # retina-adsb-node: one source of ADS-B truth per node
 
-Status: **draft for review**, 2026-12-23. v0.1 (the external receiver and the
+Status: **draft for review**, 2026-12-27. v0.1 (the external receiver and the
 network sources) is released and tested. v0.2 adds the USB dongle, tested on
 a real dongle. v0.2.1 accepts every receiver string the old tar1090 image took.
-v0.2.2 uses adsb.fi in place of adsb.lol.
-Open question 9 (merging per aircraft) is the next design question.
+v0.2.2 uses adsb.fi in place of adsb.lol. v0.3 merges every live source per
+aircraft; the reasons are in [MERGE.md](MERGE.md).
 
 ## The problem
 
@@ -44,8 +44,8 @@ local USB receiver is the standard hardware.
  USB RTL-SDR ─────────►│ readsb: decodes every local receiver   │── HTTP /data/aircraft.json ──► blah2-api
  external receiver ───►│   (dongle and/or external feed)        │── HTTP /health
                        │                                        │── Beast :30005 ──► tar1090 (stock image)
- adsb.fi ─────────────►│ selector: local, or one network source │
- adsb.retina.fm ──────►│   at a time, with honest status        │
+ adsb.fi ─────────────►│ aircraft table: the best position of   │
+ adsb.retina.fm ──────►│   each aircraft, with honest status    │
                        └────────────────────────────────────────┘
 ```
 
@@ -53,8 +53,9 @@ local USB receiver is the standard hardware.
 - **blah2-api** consumes `aircraft.json`. The format is unchanged, so it
   needs no code change.
 - **tar1090** runs the stock `sdr-enthusiasts/docker-tar1090` image and reads
-  the Beast output. **The map shows only what the local receivers hear.** The
-  network sources feed truth, never the map.
+  this container. **The map shows the merged aircraft**, the same ones blah2-api
+  matches against, so it is not empty on a node without a receiver (decided
+  2026-12-27). How it reads them is part of the tar1090 work (open question 6).
 - **tar1090-node is retired**: the fork, the proxy and the nginx patching.
 
 ### Two kinds of source
@@ -71,21 +72,18 @@ local USB receiver is the standard hardware.
 **Both local receivers feed one readsb**, which decodes messages from either
 or both, as a decoder with several antennas does. A node that has only one of
 the two, or loses one, carries on with the other without any switching.
-Combining raw messages in the decoder is not the per-aircraft merging this
-design rules out. That would be mixing local data with network data of a
-different freshness.
 
-**Whole-source switching** is between *local* (whatever readsb is decoding)
-and *network*.
+**Local** (whatever readsb is decoding) **and the network are merged per
+aircraft** (section 2).
 
 ## retina-adsb-node
 
 Two processes in one container:
 - **readsb**, which runs while at least one local receiver is available.
 - **The selector**, a small Python package (`retina_adsb_node/`). It starts and
-  stops readsb, chooses the source and serves the outputs. One module per
-  concern: `settings`, `network`, `dongle`, `readsb`, `selector`, `server`,
-  and `__main__` for the entry point (`python -m retina_adsb_node`).
+  stops readsb, keeps the aircraft table and serves the outputs. One module per
+  concern: `settings`, `network`, `dongle`, `readsb`, `table`, `selector`,
+  `server`, and `__main__` for the entry point (`python -m retina_adsb_node`).
 
 The container uses **host networking**, as blah2-api does. That way a
 receiver address of `127.0.0.1` means the node itself, not the inside of the
@@ -169,39 +167,47 @@ It needs no detection: it is configured, or it is not. It counts as live while
 readsb's total message counter (`messages` in its `aircraft.json`) keeps
 rising. If the counter stops rising for 20 s, the receiver is `silent`. That
 is blah2-api's match age: past it, the receiver's last positions are useless to
-blah2-api, so the network serves instead. A working receiver in a very quiet
-sky may switch to the network and back, which is harmless.
+blah2-api, so it stops updating the table. A working receiver in a very quiet
+sky may go silent and come back, which is harmless.
 
-### 2. Choosing a source (whole-source switching)
+### 2. The aircraft table
 
-One source serves at a time, in this order:
+The node keeps one table: the best known position of each aircraft, keyed by
+ICAO hex. Every live source updates it, and blah2-api gets the whole table.
 
-| Order | Source | Selected when |
+| Source | Updates the table | When |
 |---|---|---|
-| 1 | Local (dongle and/or external receiver) | readsb is running, its `aircraft.json` was written in the last 5 s, and its message counter rose in the last 20 s |
-| 2 | opendata.adsb.fi | it answered within its timeout with valid v2 JSON (`ac` is an array) |
-| 3 | adsb.retina.fm | as above |
-| none | (nothing) | no source qualifies |
+| Local (dongle and/or external receiver) | every second | readsb is running, its `aircraft.json` was written in the last 5 s, and its message counter rose in the last 20 s |
+| Network: opendata.adsb.fi, then adsb.retina.fm | every 3 s, whether or not local is live | the first one to answer with aircraft |
+
+Which entry wins, when two sources have the same aircraft:
+1. **One blah2-api can match beats one it cannot.** It needs speed and heading
+   to project an aircraft to a detection's time.
+2. **Local wins unless the network's position is more than 2 s newer.**
+3. **Between network sources, the newer position wins.**
 
 Rules:
-- **Network sources are only fetched while local is not selected.** Most
-  nodes then make no third-party requests at all.
-- **Refresh runs in the background every 3 s, and requests are answered from
-  memory straight away.** A slow upstream never slows blah2-api. That removes
-  the trigger for blah2-api's frame-dropping bug.
+- **Fields are never mixed.** A whole entry comes from one source.
+- **An aircraft without a position is left out.** It cannot be truth.
+- **An aircraft leaves when its position is 20 s old**, the oldest blah2-api
+  will match. So a source can fail for a few seconds without its aircraft
+  vanishing.
+- **A source's clock running ahead of ours is capped at our time**, so it
+  cannot look fresher than it is.
+- **The network is refreshed on its own thread**, one request at a time, and
+  requests to this container are answered from memory. A slow or missing
+  network holds up neither local updates nor blah2-api.
+- **`adsb.network: false` stops every third-party request.**
 - **Each network source gets its own 1.5 s timeout**, an overall deadline that
   bounds the whole read, and an 8 MiB size cap. A source that answers empty,
   with an error, with something other than a v2 envelope, or not at all,
-  moves selection on to the next one.
+  moves on to the next one.
 - **Empty is only reported as empty if every network source answered empty.**
   That is a real quiet sky, and it is reported with source `none`. If one
   answered empty and another failed, that is not a quiet sky: the failing one
   may have aircraft. (v0.1.0 got this wrong, and a shadow run caught it: an
   empty adsb.retina.fm plus a rate-limited adsb.lol replaced a 2 s old adsb.lol
   answer with an empty sky.)
-- **If no source gives aircraft and the sky is not known to be quiet, the last
-  good answer is served** until its data is 20 s old, which is the oldest
-  position blah2-api will match. Then the source is `none`.
 - **A rate-limited source (HTTP 429) is not asked again until its
   `Retry-After`** (seconds form; 10 s without one; never more than 10 minutes).
   adsb.fi allows 1 request a second per IP and sends no `Retry-After`, so a
@@ -225,27 +231,32 @@ This is readsb's format, which blah2-api already reads:
 {
   "now": 1797674543.0,
   "messages": 182734,
-  "aircraft": [ { "hex": "a1b2c3", "lat": 0, "lon": 0, "seen_pos": 0.4, "...": "..." } ],
-  "source": { "selected": "local", "age_s": 0.6, "reason": "receiver live" }
+  "aircraft": [ { "hex": "a1b2c3", "lat": 0, "lon": 0, "seen_pos": 0.4, "src": "local", "...": "..." } ],
+  "source": {
+    "selected": "local+opendata.adsb.fi", "counts": { "local": 6, "opendata.adsb.fi": 23 },
+    "age_s": 0.6, "reason": "receiver live; opendata.adsb.fi answered"
+  }
 }
 ```
 
-- **`now`** is the time the data was true, in seconds. For local data it is
-  readsb's own `now`. For network data it is the upstream's `now`, converted
-  from ms, when that is plausible (no more than 5 s ahead or 60 s behind the
-  request); otherwise it is the time of the request. **It is never the time
-  the data was served.**
-- **`aircraft`** passes through as the source gave it: readsb's own objects,
-  or the v2 `ac` objects, which use the same field names. Nothing is dropped
-  or invented.
-- **`seen_pos`** passes through unchanged. blah2-api computes position time as
-  `now - seen_pos`.
-- **`source`** is new. `selected` is `local`, the upstream's host name, or
-  `none`. blah2-api ignores unknown keys today and can read this later to tell
-  a broken feed from an empty sky.
+- **`now`** is the latest snapshot time of the sources in the table, in
+  seconds. A snapshot's time is readsb's own `now`, or the upstream's `now`
+  converted from ms when that is plausible (no more than 5 s ahead or 60 s
+  behind the request), otherwise the time of the request. **It is never the
+  time the data was served.**
+- **`aircraft`** holds each entry as its source gave it: readsb's own objects,
+  or the v2 `ac` objects, which use the same field names. Only these change:
+  - **`seen_pos` and `seen`** are moved to count back from the merged `now`.
+    blah2-api computes position time as `now - seen_pos`, so every position
+    keeps its true time.
+  - **`src`** is added: `local`, or the network source's host name.
+- **`source`** is new. `selected` is the sources with aircraft in the table,
+  joined with `+`, or `none`. `counts` says how many came from each. A live
+  receiver hearing nothing is still listed, with 0. blah2-api ignores unknown
+  keys today and can read this later to tell a broken feed from an empty sky.
 
-**`GET /health`** reports the same `selected`, `reason` and `age_s`, plus:
-- `ok`: true while a source is serving, or while every network source agrees
+**`GET /health`** reports the same `source` fields, plus:
+- `ok`: true while there are aircraft or a live receiver, or while every network source agrees
   the sky is empty. The HTTP status is 200 when `ok`, 503 otherwise.
 - `local`: the receiver addresses (`receivers`, a list), `beast_out` (the
   `host:port` readsb serves Beast on, or null when the port was taken), its state (`no local receiver`,
@@ -274,7 +285,7 @@ A new `adsb:` block in `default.yml`. It is a new block, so no node's
 ```yaml
 adsb:
   receiver: ""      # external receiver "host,port,protocol", ";" between several; empty = none
-  network: true     # use the network sources when no local receiver is live
+  network: true     # use the network sources, alongside any local receiver
   upstreams: ["https://opendata.adsb.fi/api", "https://adsb.retina.fm"]
   radius_nm: 40     # clamped to 250
   device: ""        # empty or "auto": the claim rule; "off": never claim; else a dongle serial
@@ -329,7 +340,7 @@ and a coordinate given as a string is not a coordinate.
 
 | Repo | Change |
 |---|---|
-| retina-node | Add the `retina-adsb-node` service. Switch `tar1090` to the stock image with `READSB_NET_CONNECTOR=retina-adsb-node,30005,beast_in`. Add the `adsb:` block. Add a merger migration that rewrites `truth.adsb.tar1090` from exactly `localhost:8078` (the shipped default, never a user choice) to the new address, following `migrate_adsb_truth_server()`. Migrate a non-empty `tar1090.adsb_source` to `adsb.receiver`. Drop the `tar1090.adsblol_*`, `adsb_upstreams` and `adsb_source` keys and their `.env` generation. |
+| retina-node | Add the `retina-adsb-node` service. Switch `tar1090` to the stock image, showing the merged aircraft (open question 6). Add the `adsb:` block. Add a merger migration that rewrites `truth.adsb.tar1090` from exactly `localhost:8078` (the shipped default, never a user choice) to the new address, following `migrate_adsb_truth_server()`. Migrate a non-empty `tar1090.adsb_source` to `adsb.receiver`. Drop the `tar1090.adsblol_*`, `adsb_upstreams` and `adsb_source` keys and their `.env` generation. |
 | blah2-arm | None required. Separately recommended: stop dropping detection frames during a fetch (audit finding, independent of this design). Later: read `source`. |
 | owl-os | Add `/etc/modprobe.d/blacklist-rtl-sdr.conf` blocking `dvb_usb_rtl28xxu`, `rtl2832`, `rtl2832_sdr` and `rtl2830`. **Never block `videodev`/`videobuf2_*`**, which the Pi's camera pipeline and HEVC decoder use. Until an image carries this, librtlsdr's auto-detach covers it. |
 | retina-gui | Rename the "tar1090" config section to "ADS-B" and point it at `adsb:`. The map card stays. |
@@ -342,31 +353,27 @@ a blah2-arm change for no functional gain.
 
 | Situation | Truth for blah2-api | Map | Status says |
 |---|---|---|---|
-| Dongle working | local | dongle aircraft | `local` |
-| Dongle and external receiver both working | local (both decoded) | aircraft from both | `local`, with counts per input |
-| External receiver drops, dongle still working | local (dongle) | dongle aircraft | `local`, `receiver silent` |
-| External receiver only, and it drops | network within 20 s | stale, then empty | `receiver silent` |
-| No dongle and no external receiver | network | empty | `no RTL device` |
-| Two RTL devices | network | empty | `ambiguous: 2 RTL devices; not claiming` |
-| blah2 uses an RTL radio (KrakenSDR) | network | empty | `blah2 uses an RTL radio (Kraken); not claiming` |
-| Kernel driver holds the dongle and detach fails | network | empty | `blocked by dvb_usb_rtl28xxu` |
-| readsb stops writing | network within 5 s | stale, then empty | `local stale` |
-| First upstream empty, hanging or failing | second upstream | (unchanged) | which source failed, and why |
-| First upstream empty, second rate-limited | last good answer from the second, for up to 20 s | (unchanged) | `HTTP 429` and `retry_in_s` |
-| Every upstream fails | none | (unchanged) | `none` plus the errors |
-| No receiver location | local only | (unchanged) | `no location` |
-| Receiver set to our own Beast port, e.g. `127.0.0.1,30005,beast_in` | as if unset | (unchanged) | a note: `it is this container's own Beast output` |
-| Another program holds the Beast port | unchanged | empty | `beast_out: null`, a note: `Beast output off` |
+| Dongle working | dongle and network, merged | the same | `local+opendata.adsb.fi`, with counts |
+| Dongle and external receiver both working | both (decoded together) and network, merged | the same | as above |
+| Dongle unplugged, or a receiver drops | its aircraft move to the network's positions as theirs age | the same | `no RTL device` or `receiver silent` |
+| No internet, dongle working | the dongle's aircraft | the same | `local`, and each network error |
+| No dongle and no external receiver | network | the same | `no RTL device` |
+| Two RTL devices | network | the same | `ambiguous: 2 RTL devices; not claiming` |
+| blah2 uses an RTL radio (KrakenSDR) | network | the same | `blah2 uses an RTL radio (Kraken); not claiming` |
+| Kernel driver holds the dongle and detach fails | network | the same | `blocked by dvb_usb_rtl28xxu` |
+| readsb stops writing | as a receiver dropping | the same | `readsb output stale` |
+| First upstream empty, hanging or failing | second upstream | the same | which source failed, and why |
+| First upstream empty, second rate-limited | aircraft already in the table, until 20 s old | the same | `HTTP 429` and `retry_in_s` |
+| Every upstream fails, no receiver | the table empties within 20 s | the same | `none` plus the errors |
+| No receiver location | local only | the same | `no location` |
+| Receiver set to our own Beast port, e.g. `127.0.0.1,30005,beast_in` | as if unset | the same | a note: `it is this container's own Beast output` |
+| Another program holds the Beast port | unchanged | unchanged | `beast_out: null`, a note: `Beast output off` |
 
 ## Not in scope
 
 These are deliberately left out to keep this simple:
-- Merging local and network data per aircraft, for now. Testing has shown
-  that whole-source switching is **not** enough once a short-range dongle is
-  live (see open question 9), so a merge is being designed separately.
 - MLAT, feeding ADSBHub or adsb.lol, gRPC, and fusion per field group (the
   adsb-service target design).
-- Showing network aircraft on the map.
 - Sharing the dongle with LAN peers automatically. That is stage 3. Another
   node's Beast port is already usable by hand as an `adsb.receiver`, so stage 3
   only adds publishing on the LAN and, if wanted, discovery.
@@ -375,7 +382,7 @@ These are deliberately left out to keep this simple:
 ## Open questions
 
 1. **Dead antenna vs empty sky.** v0.2 applies the 20 s silence rule to the
-   dongle too, so both fall back to the network, which is the safe outcome.
+   dongle too, so the network carries on alone, which is the safe outcome.
    Whether a dead antenna also needs its own alarm (a dongle silent for hours
    while the network shows aircraft nearby) waits for measurement.
 2. **Gain.** v0.2 uses readsb's default for the dongle. A fixed value or
@@ -387,7 +394,9 @@ These are deliberately left out to keep this simple:
 5. **Nodes with a non-default radius.** Carry over `tar1090.adsblol_radius`
    when it differs from the shipped 40, or let `radius_nm` start at 40
    everywhere.
-6. **How tar1090 reaches the Beast port.** retina-adsb-node is on the host
+6. **How tar1090 gets its aircraft.** The map shows the merged aircraft, so
+   it needs this container's `aircraft.json` rather than only its Beast output.
+   Either way, retina-adsb-node is on the host
    network and tar1090 is on the compose bridge. Options:
    - bind readsb's Beast output to the Docker bridge address, and give tar1090
      `extra_hosts: host.docker.internal:host-gateway`; or
@@ -395,23 +404,13 @@ These are deliberately left out to keep this simple:
 7. **Receivers that only send SBS.** readsb cannot rebuild Beast messages from
    decoded SBS text, so with an `sbs_in` receiver the Beast output is nearly
    empty (seen in testing). Truth is unaffected, because it comes from
-   `aircraft.json`. The map (step 5) and LAN sharing (step 6) read the Beast
-   output, so they would show nothing for those users. Options: tell users to
-   send Beast where their receiver offers it (most do), or have tar1090 read
-   `aircraft.json` as well. Decide with the tar1090 work.
+   `aircraft.json`, and so does the map. LAN sharing (step 6) reads the Beast
+   output, so it would have nothing to share for those users.
 8. **adsb.lol's daily allowance.** Closed: the cap of 500 requests a day is
    enforced, so adsb.fi replaced adsb.lol (section 2).
 
-9. **Whole-source switching hides the network's aircraft.** On a lab node
-   (2026-12-20) the dongle heard 4-9 aircraft with positions, out to about
-   105 km. adsb.lol had about 150 within 120 nm, and none beyond 100 km was
-   heard by the dongle. While local is live, the network is not asked, so
-   blah2-api would get the dongle's handful instead. The likely answer is a
-   per-aircraft merge: local entries where the dongle hears an aircraft, the
-   network for the rest, with each network `seen_pos` shifted so that
-   `now - seen_pos` stays the true position time. That needs a cloud source
-   that allows continuous polling, which adsb.fi and adsb.retina.fm both do.
-   Being designed separately; until then, whole-source switching stays.
+9. **Whole-source switching hides the network's aircraft.** Closed in v0.3 by
+   the aircraft table (section 2). See [MERGE.md](MERGE.md).
 
 ## Build order
 
@@ -437,7 +436,7 @@ These are deliberately left out to keep this simple:
      median range about 40 km.
    - **Still untested on hardware:** plugging and unplugging (only against a
      fake sysfs), and the `blocked` state.
-5. **tar1090 goes back to the stock image**, reading the Beast port.
+5. **tar1090 goes back to the stock image**, showing the merged aircraft.
    tar1090-node is retired.
 6. **Stage 3: LAN publishing.**
 

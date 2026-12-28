@@ -181,7 +181,7 @@ def test_readsb_opens_the_claimed_dongle_and_no_other():
 
 
 def write_readsb(json_dir: Path, messages: int):
-    payload = {"now": time.time(), "messages": messages, "aircraft": [{"hex": "a1b2c3", "lat": 51.5, "lon": -0.1}]}
+    payload = {"now": time.time(), "messages": messages, "aircraft": []}
     (json_dir / "aircraft.json").write_text(json.dumps(payload))
 
 
@@ -221,7 +221,7 @@ def test_a_node_with_only_a_dongle_runs_readsb_only_while_it_is_attached(tmp_pat
     unplug(sysfs, "1-2")
     s.tick()
     assert readsb.command is None
-    assert s.health()["selected"] != "local"
+    assert s.health()["selected"] == "none"
 
 
 def test_a_second_rtl_device_releases_the_dongle(tmp_path, sysfs, monkeypatch):

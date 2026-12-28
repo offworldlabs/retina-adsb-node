@@ -14,7 +14,7 @@ from pathlib import Path
 
 from . import __doc__ as PACKAGE_DOC
 from .readsb import Readsb, readsb_command
-from .selector import Selector
+from .selector import Selector, in_background
 from .server import make_handler
 from .settings import Settings, blah2_uses_rtl, load_settings, without_self_loops
 
@@ -98,7 +98,13 @@ def main(argv: list[str] | None = None) -> int:
 
     readsb = Readsb(None)
     selector = Selector(
-        settings, args.json_dir, readsb, sysfs=args.usb_sysfs, make_command=make_command, beast_out=beast_out
+        settings,
+        args.json_dir,
+        readsb,
+        sysfs=args.usb_sysfs,
+        make_command=make_command,
+        beast_out=beast_out,
+        run_network=in_background,
     )
 
     host, _, port = args.listen.rpartition(":")

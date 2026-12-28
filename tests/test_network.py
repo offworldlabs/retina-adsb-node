@@ -15,8 +15,9 @@ from retina_adsb_node.network import (
     upstream_now,
     upstream_url,
 )
-from retina_adsb_node.selector import NETWORK_MAX_AGE_S, Selector
+from retina_adsb_node.selector import Selector
 from retina_adsb_node.settings import Settings
+from retina_adsb_node.table import POSITION_MAX_AGE_S
 
 LOCATION = (51.5, -0.1)
 
@@ -189,16 +190,19 @@ def test_retry_after_parsing(header, seconds):
     assert retry_after(header) == seconds
 
 
-def test_last_good_answer_is_served_until_it_is_too_old(tmp_path, upstream):
+def test_last_good_answer_is_served_until_it_is_too_old(tmp_path, upstream, monkeypatch):
     upstream.behaviours["a"] = ("json", v2(AIRCRAFT))
     s = selector(tmp_path, upstream, "a")
     upstream.behaviours["a"] = ("status", 500)
     s._last_network_attempt = None
     s.tick()
     assert s.health()["aircraft"] == 1  # still fresh enough
-    s.network_result.now -= NETWORK_MAX_AGE_S + 1
+    later = time.time() + POSITION_MAX_AGE_S + 1
+    monkeypatch.setattr(time, "time", lambda: later)
+    s._last_network_attempt = None
     s.tick()
     assert s.health()["aircraft"] == 0
+    assert s.health()["ok"] is False
 
 
 def test_refresh_is_throttled(tmp_path, upstream):
@@ -239,5 +243,7 @@ def test_served_payload_keeps_the_upstream_time(tmp_path, upstream):
     upstream.behaviours["a"] = ("json", v2(AIRCRAFT, now_ms=true_time * 1000))
     payload = json.loads(selector(tmp_path, upstream, "a").aircraft_body())
     assert payload["now"] == pytest.approx(true_time, abs=0.01)
-    assert payload["aircraft"] == AIRCRAFT
+    source = f"127.0.0.1:{upstream.server.server_port}"
+    assert payload["aircraft"] == [{**AIRCRAFT[0], "src": source}]
+    assert payload["source"]["counts"] == {source: 1}
     assert payload["source"]["age_s"] == pytest.approx(3, abs=0.5)

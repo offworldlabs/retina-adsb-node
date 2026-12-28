@@ -1,7 +1,7 @@
 """retina-adsb-node: the single source of ADS-B truth on a RETINA node.
 
 Runs readsb on the node's local receivers (a user's own receiver and the USB
-dongle), falls back to network sources when no local receiver is live, and
+dongle), merges them per aircraft with a network source, and
 serves one aircraft.json for blah2-api plus a /health report. The rules, and the reasons behind each one, are in
 docs/DESIGN.md.
 
@@ -18,4 +18,4 @@ Invariants a future editor must keep:
   --device-type=none otherwise, so it never opens a radio we did not claim.
 """
 
-__version__ = "0.2.2"
+__version__ = "0.3.0"

@@ -1,4 +1,4 @@
-"""Selection: choose the source each tick and keep the payload and health report ready to serve."""
+"""Selection: feed every live source into the aircraft table and keep the payload and health report ready to serve."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from .dongle import KERNEL_TV_DRIVER, RtlDevice, choose_dongle, scan_rtl
 from .network import SourceError, fetch_v2, upstream_url
 from .readsb import Readsb
 from .settings import Settings, _number
+from .table import LOCAL, POSITION_MAX_AGE_S, AircraftTable
 
 log = logging.getLogger("retina-adsb-node")
 
@@ -25,7 +26,6 @@ LOCAL_FRESH_S = 5.0  # readsb rewrites aircraft.json every second
 # blah2-api's match age: past it, a silent receiver's positions are useless.
 RECEIVER_SILENT_S = 20.0
 NETWORK_INTERVAL_S = 3.0
-NETWORK_MAX_AGE_S = 20.0  # blah2-api's matcher ignores positions older than this
 DONGLE_SCAN_S = 5.0
 
 
@@ -49,8 +49,17 @@ class NetworkResult:
     aircraft: list[dict] = field(default_factory=list)
 
 
+def in_background(job) -> None:
+    threading.Thread(target=job, name="network", daemon=True).start()
+
+
 class Selector:
-    """Chooses one source each tick and publishes it. tick() runs on one background thread."""
+    """Merges the live sources each tick and publishes the result. tick() runs on one background thread.
+
+    The network is refreshed through run_network: in_background in production, so
+    a slow or missing network never holds up the local receivers. The default
+    runs it inline, which keeps tests deterministic.
+    """
 
     def __init__(
         self,
@@ -61,6 +70,7 @@ class Selector:
         sysfs: Path | None = None,
         make_command=None,
         beast_out: str | None = None,
+        run_network=lambda job: job(),
     ):
         self.settings = settings
         self.beast_out = beast_out  # host:port readsb serves Beast on, None when off
@@ -77,7 +87,11 @@ class Selector:
         self._last_scan: float | None = None
         self._restarts_at_claim = 0
         self.upstreams = [UpstreamState(base) for base in settings.upstreams]
+        self.table = AircraftTable()
+        self.run_network = run_network
+        self._network_running = False
         self.network_result: NetworkResult | None = None
+        self._merged_result: NetworkResult | None = None  # the last one put in the table
         self._last_network_attempt: float | None = None
         self._messages: int | None = None
         self._messages_rose_at: float | None = None
@@ -171,9 +185,17 @@ class Selector:
                 self.network_result = NetworkResult(upstream.name, now, aircraft)
                 return
         # A quiet sky only when every source answered empty. If any failed or was
-        # skipped, keep the previous result, which ages out after NETWORK_MAX_AGE_S.
+        # skipped, keep the previous result, which ages out after POSITION_MAX_AGE_S.
         if all_answered_empty:
             self.network_result = NetworkResult(None, time.time())
+
+    def _network_job(self) -> None:
+        try:
+            self._refresh_network()
+        except Exception:
+            log.exception("network refresh failed")
+        finally:
+            self._network_running = False
 
     def _network(self) -> tuple[NetworkResult | None, str]:
         s = self.settings
@@ -183,10 +205,11 @@ class Selector:
             return None, "no network sources configured"
         if s.location is None:
             return None, "no receiver location; network sources need one"
-        if self._network_due():
-            self._refresh_network()
+        if not self._network_running and self._network_due():
+            self._network_running = True
+            self.run_network(self._network_job)
         result = self.network_result
-        if result is None or time.time() - result.now > NETWORK_MAX_AGE_S:
+        if result is None or time.time() - result.now > POSITION_MAX_AGE_S:
             errors = "; ".join(f"{u.name}: {u.last_error}" for u in self.upstreams if u.last_error)
             return None, f"no network source answered ({errors})" if errors else "no network source answered"
         if result.source is None:
@@ -197,26 +220,41 @@ class Selector:
 
     def tick(self) -> None:
         local, local_state = self._local()
+        result, network_reason = self._network()
+        wall = time.time()
+        live_nows = []
         if local is not None:
-            selected, reason = "local", local_state
-            now, aircraft, messages = local["now"], local["aircraft"], local.get("messages", 0)
-        else:
-            result, network_reason = self._network()
-            reason = f"{local_state}; {network_reason}"
-            messages = 0
-            if result is not None and result.source is not None:
-                selected, now, aircraft = result.source, result.now, result.aircraft
-            else:
-                selected, now, aircraft = "none", result.now if result else time.time(), []
+            self.table.update(LOCAL, local["now"], local["aircraft"], wall)
+            live_nows.append(min(local["now"], wall))
+        if result is not None:
+            if result is not self._merged_result and result.source is not None:
+                self.table.update(result.source, result.now, result.aircraft, wall)
+            self._merged_result = result
+            live_nows.append(min(result.now, wall))
+        self.table.prune(wall)
 
-        age = round(max(0.0, time.time() - now), 1)
-        source = {"selected": selected, "reason": reason, "age_s": age}
+        counts = self.table.counts()
+        if local is not None:
+            counts.setdefault(LOCAL, 0)
+        names = [n for n in dict.fromkeys([LOCAL, *(u.name for u in self.upstreams)]) if n in counts]
+        selected = "+".join(names) or "none"
+        now, aircraft = self.table.snapshot(max(live_nows, default=0.0))
+        if not live_nows and not aircraft:
+            now = wall
+        messages = local.get("messages", 0) if local is not None else 0
+        reason = f"{local_state}; {network_reason}"
+
+        source = {
+            "selected": selected,
+            "counts": {n: counts[n] for n in names},
+            "reason": reason,
+            "age_s": round(max(0.0, time.time() - now), 1),
+        }
         body = json.dumps({"now": now, "messages": messages, "aircraft": aircraft, "source": source}).encode()
-        # A quiet sky that every source agrees on is healthy; no source at all is not.
-        quiet_sky = selected == "none" and self.network_result is not None and self.network_result.source is None
         health = {
             "version": __version__,
-            "ok": selected != "none" or quiet_sky,
+            # An empty sky is healthy when the network agrees it is empty; having no source at all is not.
+            "ok": selected != "none" or result is not None,
             **source,
             "aircraft": len(aircraft),
             "local": {
